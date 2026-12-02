@@ -43,10 +43,19 @@ BEGIN
 END
 $$;
 
--- Ensure current migration runner (postgres) can transfer ownership to wecare_migrator
--- and Express rlsPool (wecare_app_user) can execute SET LOCAL ROLE authenticated.
+-- Ensure current migration runner (postgres in Supabase) can transfer ownership
+-- to wecare_migrator and Express rlsPool (wecare_app_user) can run SET LOCAL ROLE authenticated.
+-- In Supabase, `postgres` is NOSUPERUSER with CREATEROLE + ADMIN OPTION on anon/authenticated/service_role.
 GRANT wecare_migrator TO CURRENT_USER;
 GRANT authenticated TO wecare_app_user;
+GRANT USAGE, CREATE ON SCHEMA public TO wecare_migrator;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
+    GRANT anon, authenticated TO authenticator;
+  END IF;
+END
+$$;
 
 -- ----------------------------------------------------------------------------
 -- 2. Transfer Object Ownership to wecare_migrator (Locks DDL/ALTER/DROP/DISABLE TRIGGER)

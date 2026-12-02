@@ -17,8 +17,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { DEPENDENCY_ORDERED_TABLES, DomainTable } from './migrate_sqlite_to_pg';
+import { DEPENDENCY_ORDERED_TABLES, DomainTable, resolvePsqlBin, TABLE_SCHEMAS } from './migrate_sqlite_to_pg';
 import { encryptFileGCM } from './backup_crypto';
+
+/**
+ * Cloud-only schema artifacts intentionally excluded from SQLite rollback:
+ *   1. public.users.auth_user_id       (Supabase GoTrue UUID; unused in local SQLite JWT auth)
+ *   2. public.system_maintenance_state (Postgres trigger freeze table; SQLite uses DB_READ_ONLY env)
+ *   3. public.google_oauth_credentials (Encrypted cloud multi-instance OAuth token store)
+ */
+export const INTENTIONALLY_EXCLUDED_CLOUD_ONLY_ARTIFACTS = [
+  'public.users.auth_user_id',
+  'public.system_maintenance_state',
+  'public.google_oauth_credentials',
+] as const;
 
 const SQLITE_SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS users (
@@ -29,8 +41,10 @@ CREATE TABLE IF NOT EXISTS users (
   title TEXT NOT NULL,
   avatar TEXT NOT NULL,
   phone TEXT,
+  team TEXT DEFAULT 'Admission Team',
+  is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
-  team TEXT DEFAULT 'Admission Team'
+  updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS universities (
   id TEXT PRIMARY KEY,
@@ -442,7 +456,7 @@ CREATE INDEX IF NOT EXISTS idx_sheets_queue_handover ON sheets_sync_queue(handov
 `;
 
 const SQLITE_COLUMNS: Record<DomainTable, string[]> = {
-  users: ['id', 'name', 'email', 'role', 'title', 'avatar', 'phone', 'created_at', 'team'],
+  users: ['id', 'name', 'email', 'role', 'title', 'avatar', 'phone', 'team', 'is_active', 'created_at', 'updated_at'],
   universities: [
     'id', 'name_en', 'name_ko', 'city', 'ranking', 'website_url',
     'topik_requirement', 'ielts_requirement', 'bank_balance_usd', 'accredited',
@@ -569,13 +583,19 @@ const JSON_COLS = new Set([
   'row_payload_json',
 ]);
 
-function coerceToSqliteValue(col: string, val: unknown): string | number | null {
+function coerceToSqliteValue(table: DomainTable, col: string, val: unknown): string | number | null {
   if (val === undefined || val === null) return null;
   if (BOOLEAN_COLS.has(col)) {
     return val === true || val === 1 || val === '1' || val === 't' || val === 'true' ? 1 : 0;
   }
   if (JSON_COLS.has(col)) {
     return typeof val === 'string' ? val : JSON.stringify(val);
+  }
+  if (TABLE_SCHEMAS[table]?.[col]?.pgType === 'timestamptz') {
+    const raw = String(val).trim();
+    if (!raw) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : raw;
   }
   if (typeof val === 'number') return val;
   if (typeof val === 'boolean') return val ? 1 : 0;
@@ -610,11 +630,20 @@ export function writeRollbackSqliteFromSnapshot(
         const placeholders = cols.map(() => '?').join(', ');
         const stmt = target.prepare(`INSERT INTO "${table}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${placeholders})`);
 
-        for (const r of rows) {
+        for (const rawRow of rows) {
+          const r =
+            table === 'users'
+              ? {
+                  ...rawRow,
+                  is_active: rawRow.is_active === undefined || rawRow.is_active === null ? 1 : rawRow.is_active,
+                  updated_at: rawRow.updated_at ?? rawRow.created_at,
+                }
+              : rawRow;
+
           if (table === 'sheets_sync_queue' && r.id) {
             maxQueueId = Math.max(maxQueueId, Number(r.id) || 0);
           }
-          const values = cols.map((c) => coerceToSqliteValue(c, r[c]));
+          const values = cols.map((c) => coerceToSqliteValue(table, c, r[c]));
           stmt.run(...values);
         }
       }
@@ -650,9 +679,10 @@ export function writeRollbackSqliteFromSnapshot(
 }
 
 export function exportPgSnapshotViaPsql(pgUrl: string, allowUnfrozen = false): Record<DomainTable, Record<string, any>[]> {
+  const psql = resolvePsqlBin();
   if (!allowUnfrozen) {
     const frozenOut = execFileSync(
-      'psql',
+      psql,
       [pgUrl, '-t', '-A', '-c', 'SELECT read_only FROM public.system_maintenance_state WHERE id = 1;'],
       { encoding: 'utf8' }
     ).trim();
@@ -664,7 +694,7 @@ export function exportPgSnapshotViaPsql(pgUrl: string, allowUnfrozen = false): R
   const snapshot = {} as Record<DomainTable, Record<string, any>[]>;
   for (const table of DEPENDENCY_ORDERED_TABLES) {
     const jsonOut = execFileSync(
-      'psql',
+      psql,
       [pgUrl, '-t', '-A', '-c', `SELECT COALESCE(json_agg(t), '[]'::json) FROM public.${table} t;`],
       { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }
     ).trim();

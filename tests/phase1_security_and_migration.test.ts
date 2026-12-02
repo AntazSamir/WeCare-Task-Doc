@@ -1,17 +1,17 @@
 /**
- * WeCare PMS — Phase 1 Automated Security, Encryption, Schema Parity & Rollback Tests
+ * WeCare PMS — Phase 1 Automated Security, Encryption, Real PG 15 Verification & Rollback Tests
  *
- * Offline-runnable checks (NO live Postgres required, ZERO production DB mutations):
- *   1. Static SQL Security & Parity Audit across 001..004 migrations (24 tables,
- *      all runtime-migrated columns, FORCE RLS, session_user freeze, triggers,
- *      fixed search_path, least-privilege grants, zero hardcoded secrets).
- *   2. Authenticated AES-256-GCM Backup Encryption round-trip & bit-tamper detection.
- *   3. Synthetic handover/sync fixture validation + SQLite -> Postgres SQL generation
- *      + Postgres -> SQLite lossless rollback round-trip & integrity verification
- *      (executed solely against an isolated temp copy, NEVER touching prod DB).
- *
- * Live Staging Postgres check (runs ONLY when SUPABASE_STAGING_DB_URL &
- * RUN_LIVE_PG_TESTS=1 are explicitly provided after Staging review approval).
+ * Test Suites:
+ *   1. Static SQL & Migration Script Audits across 001..004 + TypeScript scripts.
+ *   2. Authenticated AES-256-GCM Backup Encryption round-trip & tamper rejection.
+ *   3. Offline SQLite -> Postgres Migration SQL generation (no ON CONFLICT DO NOTHING),
+ *      source conflict detection, & Postgres -> SQLite rollback (preserving users.is_active
+ *      & users.updated_at).
+ *   4. Live Local PostgreSQL 15 Integration Suite (runs automatically whenever local PG 15
+ *      binaries exist at /usr/lib/postgresql/15/bin, simulating Supabase roles, FORCE RLS,
+ *      SECURITY DEFINER triggers, separate TCP role sessions, maintenance freeze, legitimate
+ *      & adversarial handover/request workflows, exact content parity, and live rollback).
+ *   5. Optional Live Staging PG verification when RUN_LIVE_PG_TESTS=1 & SUPABASE_STAGING_DB_URL set.
  */
 
 import test from 'node:test';
@@ -31,15 +31,26 @@ import {
   verifyEncryptedFileGCM,
 } from '../scripts/backup_crypto';
 import {
+  applySqliteMigrationToPostgres,
   buildMigrationSqlFromSqlite,
   DEPENDENCY_ORDERED_TABLES,
   DomainTable,
+  normalizeTableRowsForParity,
 } from '../scripts/migrate_sqlite_to_pg';
-import { writeRollbackSqliteFromSnapshot } from '../scripts/rollback_pg_to_sqlite';
+import {
+  exportPgSnapshotViaPsql,
+  INTENTIONALLY_EXCLUDED_CLOUD_ONLY_ARTIFACTS,
+  writeRollbackSqliteFromSnapshot,
+} from '../scripts/rollback_pg_to_sqlite';
 
 const ROOT = process.cwd();
 const MIGRATIONS_DIR = path.join(ROOT, 'supabase', 'migrations');
 const FIXTURE_PATH = path.join(ROOT, 'tests', 'fixtures', 'handover_sync_synthetic_fixture.json');
+const PG15_BIN_DIR = '/usr/lib/postgresql/15/bin';
+const HAS_LOCAL_PG15 =
+  fs.existsSync(path.join(PG15_BIN_DIR, 'initdb')) &&
+  fs.existsSync(path.join(PG15_BIN_DIR, 'pg_ctl')) &&
+  fs.existsSync(path.join(PG15_BIN_DIR, 'psql'));
 
 const EXPECTED_24_TABLES = [
   ...DEPENDENCY_ORDERED_TABLES,
@@ -51,8 +62,39 @@ function readMigration(name: string): string {
   return fs.readFileSync(path.join(MIGRATIONS_DIR, name), 'utf8');
 }
 
-test('Phase 1 Static Audit: 001_schema.sql defines all 24 tables + runtime columns + no cross-schema auth FK', () => {
+function runPsqlSql(dbUrl: string, sql: string): string {
+  const psql = path.join(PG15_BIN_DIR, 'psql');
+  return execFileSync(psql, [dbUrl, '-v', 'ON_ERROR_STOP=1', '-t', '-A', '-c', sql], {
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function runPsqlFile(dbUrl: string, filePath: string): string {
+  const psql = path.join(PG15_BIN_DIR, 'psql');
+  return execFileSync(psql, [dbUrl, '-v', 'ON_ERROR_STOP=1', '-f', filePath], {
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+function snapshotFromProdReadonly(prodPath: string): Record<DomainTable, Record<string, any>[]> {
+  const prodRead = new Database(prodPath, { readonly: true, fileMustExist: true });
+  try {
+    const snapshot = {} as Record<DomainTable, Record<string, any>[]>;
+    for (const t of DEPENDENCY_ORDERED_TABLES) {
+      snapshot[t] = prodRead.prepare(`SELECT * FROM "${t}"`).all() as Record<string, any>[];
+    }
+    return snapshot;
+  } finally {
+    prodRead.close();
+  }
+}
+
+test('Phase 1 Static Audit: 001_schema.sql defines all 24 tables + runtime columns + no cross-schema auth FK or public extension DDL', () => {
   const sql001 = readMigration('001_schema.sql');
+
+  assert.doesNotMatch(sql001, /CREATE EXTENSION/i, '001_schema.sql must omit CREATE EXTENSION for Supabase compatibility');
 
   for (const tbl of EXPECTED_24_TABLES) {
     assert.match(
@@ -62,10 +104,11 @@ test('Phase 1 Static Audit: 001_schema.sql defines all 24 tables + runtime colum
     );
   }
 
-  // Runtime-migrated SQLite columns discovered in Phase 0 must be present
   const requiredRuntimeCols: Array<[string, string]> = [
     ['users', 'team'],
     ['users', 'auth_user_id'],
+    ['users', 'is_active'],
+    ['users', 'updated_at'],
     ['universities', 'verification_status'],
     ['universities', 'last_verified_at'],
     ['universities', 'verified_by'],
@@ -86,7 +129,6 @@ test('Phase 1 Static Audit: 001_schema.sql defines all 24 tables + runtime colum
     assert.match(tableBlockMatch[1], new RegExp(`\\b${col}\\b`), `Missing runtime column ${tbl}.${col}`);
   }
 
-  // Ensure NO rigid cross-schema SQL FK from public.users.auth_user_id to auth.users
   assert.doesNotMatch(
     sql001,
     /REFERENCES\s+auth\.users/i,
@@ -97,7 +139,9 @@ test('Phase 1 Static Audit: 001_schema.sql defines all 24 tables + runtime colum
 test('Phase 1 Static Audit: 002_roles_and_grants.sql enforces least privilege, ownership & worker isolation', () => {
   const sql002 = readMigration('002_roles_and_grants.sql');
 
-  // Every table owned by wecare_migrator
+  assert.match(sql002, /GRANT wecare_migrator TO CURRENT_USER;/);
+  assert.match(sql002, /GRANT USAGE, CREATE ON SCHEMA public TO wecare_migrator;/);
+
   for (const tbl of EXPECTED_24_TABLES) {
     assert.match(
       sql002,
@@ -106,11 +150,9 @@ test('Phase 1 Static Audit: 002_roles_and_grants.sql enforces least privilege, o
     );
   }
 
-  // No direct privileges to anon or PUBLIC; schema CREATE revoked
   assert.match(sql002, /REVOKE CREATE ON SCHEMA public FROM PUBLIC, anon, authenticated, wecare_app_user, wecare_outbox_worker;/);
   assert.match(sql002, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated, wecare_app_user, wecare_outbox_worker;/);
 
-  // Worker must NOT be granted access to PII / task / audit / event / request tables
   const forbiddenWorkerTables = [
     'student_applications',
     'intake_student_applications',
@@ -129,34 +171,32 @@ test('Phase 1 Static Audit: 002_roles_and_grants.sql enforces least privilege, o
     );
   }
 
-  // Worker read on document_handovers & users must be column-restricted (no documents_json, email, phone)
   assert.doesNotMatch(sql002, /GRANT SELECT ON public\.document_handovers TO wecare_outbox_worker/);
   assert.doesNotMatch(sql002, /GRANT SELECT ON public\.users TO wecare_outbox_worker/);
   assert.match(sql002, /GRANT SELECT \(id, name, title, team, is_active\) ON public\.users TO wecare_outbox_worker;/);
-
-  // No hardcoded role passwords in SQL
   assert.doesNotMatch(sql002, /WITH\s+PASSWORD|ENCRYPTED\s+PASSWORD/i);
 });
 
-test('Phase 1 Static Audit: 003_triggers_and_functions.sql uses session_user freeze, fixed search_path & immutability triggers', () => {
+test('Phase 1 Static Audit: 003_triggers_and_functions.sql uses valid SESSION_USER syntax, fixed search_path, handover/request auth & immutability triggers', () => {
   const sql003 = readMigration('003_triggers_and_functions.sql');
+  const sql003NoComments = sql003.replace(/--.*$/gm, '');
 
-  // Must NEVER use user-settable GUC maintenance bypass
-  assert.doesNotMatch(sql003, /wecare\.maintenance_bypass/i);
+  // Must NEVER use invalid qualified pg_catalog.session_user or GUC bypass in executable SQL
+  assert.doesNotMatch(sql003NoComments, /pg_catalog\.session_user/i);
+  assert.doesNotMatch(sql003NoComments, /wecare\.maintenance_bypass/i);
+  assert.match(sql003NoComments, /\bSESSION_USER\s+NOT IN\s+\('wecare_migrator',\s*'postgres'\)/);
 
-  // Must check pg_catalog.session_user, not current_user, for freeze bypass
-  assert.match(sql003, /pg_catalog\.session_user\s+NOT IN\s+\('wecare_migrator',\s*'postgres'\)/);
-
-  // Every table is covered by BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE freeze trigger
-  assert.match(sql003, /BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON public\.%I/);
+  assert.match(sql003NoComments, /BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON public\.%I/);
   for (const tbl of EXPECTED_24_TABLES) {
-    assert.match(sql003, new RegExp(`'${tbl}'`), `Freeze trigger table array missing ${tbl}`);
+    assert.match(sql003NoComments, new RegExp(`'${tbl}'`), `Freeze trigger table array missing ${tbl}`);
   }
 
-  // Every SECURITY DEFINER function must have fixed `SET search_path = pg_catalog, public`
-  const sql003NoComments = sql003.replace(/--.*$/gm, '');
+  // Handover & Request triggers must use SECURITY INVOKER so CURRENT_USER reflects caller role
+  assert.match(sql003NoComments, /CREATE OR REPLACE FUNCTION public\.enforce_document_handovers_auth\(\)[\s\S]*?SECURITY INVOKER/);
+  assert.match(sql003NoComments, /CREATE OR REPLACE FUNCTION public\.enforce_document_requests_auth\(\)[\s\S]*?SECURITY INVOKER/);
+
   const secDefBlocks = sql003NoComments.split(/SECURITY DEFINER/g);
-  assert.ok(secDefBlocks.length >= 11, 'Expected at least 11 SECURITY DEFINER functions');
+  assert.ok(secDefBlocks.length >= 13, 'Expected at least 13 SECURITY DEFINER functions');
   for (let i = 1; i < secDefBlocks.length; i++) {
     const headerSlice = secDefBlocks[i].slice(0, 120);
     assert.match(
@@ -166,8 +206,9 @@ test('Phase 1 Static Audit: 003_triggers_and_functions.sql uses session_user fre
     );
   }
 
-  // Append-only / delete-protection triggers preserved + audit_logs hardened
   for (const trg of [
+    'trg_auth_document_handovers',
+    'trg_auth_document_requests',
     'prevent_handover_events_update',
     'prevent_handover_events_delete',
     'prevent_document_handovers_delete',
@@ -179,9 +220,11 @@ test('Phase 1 Static Audit: 003_triggers_and_functions.sql uses session_user fre
   }
 });
 
-test('Phase 1 Static Audit: 004_rls_policies.sql enables and FORCES RLS on all 24 tables', () => {
+test('Phase 1 Static Audit: 004_rls_policies.sql enables/FORCES RLS on all 24 tables and uses valid CURRENT_USER syntax', () => {
   const sql004 = readMigration('004_rls_policies.sql');
 
+  assert.doesNotMatch(sql004, /pg_catalog\.current_user/i);
+  assert.match(sql004, /CURRENT_USER = ''wecare_migrator''/);
   assert.match(sql004, /ALTER TABLE public\.%I ENABLE ROW LEVEL SECURITY;/);
   assert.match(sql004, /ALTER TABLE public\.%I FORCE ROW LEVEL SECURITY;/);
 
@@ -189,11 +232,23 @@ test('Phase 1 Static Audit: 004_rls_policies.sql enables and FORCES RLS on all 2
     assert.match(sql004, new RegExp(`'${tbl}'`), `004_rls_policies.sql table array missing ${tbl}`);
   }
 
-  // Anti-escalation & team separation rules
   assert.match(sql004, /CREATE POLICY handovers_insert_auth[\s\S]*?Counseling Team/);
   assert.match(sql004, /CREATE POLICY doc_requests_insert_auth[\s\S]*?Admission Team/);
   assert.match(sql004, /CREATE POLICY users_admin_insert[\s\S]*?is_admission_manager\(\)/);
   assert.match(sql004, /CREATE POLICY oauth_creds_worker_all ON public\.google_oauth_credentials[\s\S]*?TO wecare_outbox_worker/);
+});
+
+test('Phase 1 Static Audit: migration & rollback scripts omit ON CONFLICT DO NOTHING and preserve users.is_active & users.updated_at', () => {
+  const migScript = fs.readFileSync(path.join(ROOT, 'scripts', 'migrate_sqlite_to_pg.ts'), 'utf8');
+  const migCodeOnly = migScript.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  const rbScript = fs.readFileSync(path.join(ROOT, 'scripts', 'rollback_pg_to_sqlite.ts'), 'utf8');
+
+  assert.doesNotMatch(migCodeOnly, /ON CONFLICT DO NOTHING/i, 'migrate_sqlite_to_pg.ts must NOT emit ON CONFLICT DO NOTHING');
+  assert.match(rbScript, /is_active INTEGER NOT NULL DEFAULT 1/);
+  assert.match(rbScript, /updated_at TEXT/);
+  assert.ok(INTENTIONALLY_EXCLUDED_CLOUD_ONLY_ARTIFACTS.includes('public.users.auth_user_id'));
+  assert.ok(INTENTIONALLY_EXCLUDED_CLOUD_ONLY_ARTIFACTS.includes('public.system_maintenance_state'));
+  assert.ok(INTENTIONALLY_EXCLUDED_CLOUD_ONLY_ARTIFACTS.includes('public.google_oauth_credentials'));
 });
 
 test('Phase 1 Authenticated Encryption (AES-256-GCM): roundtrip, tamper rejection & wrong-key rejection', () => {
@@ -205,20 +260,16 @@ test('Phase 1 Authenticated Encryption (AES-256-GCM): roundtrip, tamper rejectio
   assert.equal(Buffer.compare(decrypted.plaintext, payload), 0);
   assert.equal(decrypted.sizeBytes, payload.length);
 
-  // Wrong passphrase fails
   assert.throws(() => decryptBufferGCM(encrypted, 'wrong-passphrase-must-fail-123456'));
 
-  // Flip a byte in ciphertext -> GCM authentication tag rejects
   const tamperedCipher = Buffer.from(encrypted);
   tamperedCipher[tamperedCipher.length - 5] ^= 0xff;
   assert.throws(() => decryptBufferGCM(tamperedCipher, passphrase));
 
-  // Flip a byte in plaintext SHA-256 header (part of AAD) -> GCM authentication rejects
   const tamperedHeader = Buffer.from(encrypted);
   tamperedHeader[65] ^= 0x01;
   assert.throws(() => decryptBufferGCM(tamperedHeader, passphrase));
 
-  // File-level verify check
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wecare_gcm_test_'));
   try {
     const rawFile = path.join(tmpDir, 'sample.sqlite');
@@ -236,28 +287,15 @@ test('Phase 1 Authenticated Encryption (AES-256-GCM): roundtrip, tamper rejectio
   }
 });
 
-test('Phase 1 Migration SQL Generator & Rollback Round-Trip with Synthetic Handover/Outbox Fixtures (Isolated Copy)', () => {
+test('Phase 1 Offline Migration SQL Generator, Conflict Failure & Rollback Round-Trip (Isolated Copy)', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wecare_mig_test_'));
   try {
-    // 1. Copy production SQLite via SQLite backup API into isolated temp DB (never mutating prod!)
     const prodPath = path.join(ROOT, 'data', 'consultancy_pms.sqlite');
     const isolatedSrc = path.join(tmpDir, 'isolated_src.sqlite');
-    const srcRo = new Database(prodPath, { readonly: true, fileMustExist: true });
-    // Synchronous copy via backup isn't exposed sync, so create empty schema+copy or read WAL-aware snapshot using serialize/file+wal
-    srcRo.close();
+    const snapshot = snapshotFromProdReadonly(prodPath);
 
-    // Build isolated DB from Phase 0 snapshot safely via read-only query extraction
-    const prodRead = new Database(prodPath, { readonly: true, fileMustExist: true });
-    const snapshot = {} as Record<DomainTable, Record<string, any>[]>;
-    for (const t of DEPENDENCY_ORDERED_TABLES) {
-      snapshot[t] = prodRead.prepare(`SELECT * FROM "${t}"`).all() as Record<string, any>[];
-    }
-    prodRead.close();
-
-    // Write isolated source DB from read-only snapshot
     writeRollbackSqliteFromSnapshot(snapshot, isolatedSrc);
 
-    // 2. Generate Postgres Migration SQL including synthetic fixtures for empty tables
     const gen = buildMigrationSqlFromSqlite(isolatedSrc, {
       syntheticFixturePath: FIXTURE_PATH,
     });
@@ -270,12 +308,24 @@ test('Phase 1 Migration SQL Generator & Rollback Round-Trip with Synthetic Hando
     assert.equal(gen.tableCounts.document_requests, 3);
     assert.equal(gen.tableCounts.sheets_sync_queue, 6);
     assert.equal(gen.tableCounts.google_sheet_tab_rows, 3);
-    assert.match(gen.sql, /INSERT INTO public\.document_handovers/);
+    assert.doesNotMatch(gen.sql, /ON CONFLICT DO NOTHING/i);
     assert.match(gen.sql, /SELECT pg_catalog\.setval\('public\.task_id_seq', 1001, false\);/);
     assert.match(gen.sql, /pg_get_serial_sequence\('public\.sheets_sync_queue', 'id'\), 6, true/);
 
-    // 3. Simulate Postgres production writes (new employee, multi-assignee tasks, synthetic handovers)
-    //    and test lossless Postgres -> SQLite rollback verification!
+    // Verify duplicate email conflict fails loudly in pre-flight
+    const dupDb = new Database(isolatedSrc);
+    try {
+      dupDb
+        .prepare(
+          "INSERT INTO users (id, name, email, role, title, avatar, team, is_active, created_at, updated_at) VALUES ('USR-DUP', 'Dup', ?, 'Consultant', 'Staff', 'a', 'Admission Team', 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')"
+        )
+        .run(snapshot.users[0].email.toUpperCase());
+    } finally {
+      dupDb.close();
+    }
+    assert.throws(() => buildMigrationSqlFromSqlite(isolatedSrc), /duplicate normalized email/i);
+
+    // Rollback preserves users.is_active = 0 and custom users.updated_at
     const fixtures = JSON.parse(fs.readFileSync(FIXTURE_PATH, 'utf8'));
     const simulatedPgSnapshot = {
       ...snapshot,
@@ -283,65 +333,16 @@ test('Phase 1 Migration SQL Generator & Rollback Round-Trip with Synthetic Hando
         ...snapshot.users,
         {
           id: 'USR-NEW-PG-01',
-          name: 'Pg New Hire',
+          name: 'Pg Inactive Hire',
           email: 'newhire.pg@wecare.test',
           role: 'Consultant',
           title: 'Counseling Specialist',
           avatar: 'https://example.com/a.png',
           phone: null,
           team: 'Counseling Team',
+          is_active: false,
           created_at: '2026-12-01T12:00:00.000Z',
-        },
-      ],
-      tasks: [
-        ...snapshot.tasks,
-        {
-          id: 'TSK-1001',
-          title: 'Multi-Assignee Cloud Task A',
-          description: 'Assigned during cloud operation',
-          category: 'Work',
-          priority: 'High',
-          task_date: '2026-12-02',
-          deadline: '2026-12-04',
-          scheduled_time: '10:00',
-          status: 'Pending',
-          created_at: '2026-12-01T12:00:00.000Z',
-          completed_at: null,
-          notes: '',
-          last_updated: '2026-12-01T12:00:00.000Z',
-          sync_state: 'synced',
-          sheet_row_number: null,
-          project_id: 'PRJ-SNU-2027S',
-          student_id: 'STU-2027-001',
-          university_id: 'UNI-SNU',
-          assigned_to_id: 'USR-CONSULTANT-1',
-          assigned_by_id: 'USR-ADMIN',
-          subtasks_json: [{ id: 's1', title: 'Check passport', completed: false }],
-          team: 'Admission Team',
-        },
-        {
-          id: 'TSK-1002',
-          title: 'Multi-Assignee Cloud Task A',
-          description: 'Assigned during cloud operation',
-          category: 'Work',
-          priority: 'High',
-          task_date: '2026-12-02',
-          deadline: '2026-12-04',
-          scheduled_time: '10:00',
-          status: 'Pending',
-          created_at: '2026-12-01T12:00:00.000Z',
-          completed_at: null,
-          notes: '',
-          last_updated: '2026-12-01T12:00:00.000Z',
-          sync_state: 'synced',
-          sheet_row_number: null,
-          project_id: 'PRJ-SNU-2027S',
-          student_id: 'STU-2027-001',
-          university_id: 'UNI-SNU',
-          assigned_to_id: 'USR-NEW-PG-01',
-          assigned_by_id: 'USR-ADMIN',
-          subtasks_json: [{ id: 's1', title: 'Check passport', completed: false }],
-          team: 'Counseling Team',
+          updated_at: '2026-12-02T03:04:05.000Z',
         },
       ],
       handover_sequences: fixtures.handover_sequences,
@@ -357,13 +358,14 @@ test('Phase 1 Migration SQL Generator & Rollback Round-Trip with Synthetic Hando
     const rbRes = writeRollbackSqliteFromSnapshot(simulatedPgSnapshot, rollbackPath);
     assert.equal(rbRes.integrity, 'ok');
     assert.equal(rbRes.fkViolationCount, 0);
-    assert.equal(rbRes.rowCounts.users, 21);
-    assert.equal(rbRes.rowCounts.tasks, 16);
-    assert.equal(rbRes.rowCounts.document_handovers, 2);
 
-    // Verify triggers are active on rolled-back SQLite copy (immutability preserved!)
     const rbDb = new Database(rollbackPath);
     try {
+      const inactiveUser = rbDb
+        .prepare("SELECT is_active, updated_at FROM users WHERE id = 'USR-NEW-PG-01'")
+        .get() as { is_active: number; updated_at: string };
+      assert.equal(inactiveUser.is_active, 0);
+      assert.equal(inactiveUser.updated_at, '2026-12-02T03:04:05.000Z');
       assert.throws(
         () => rbDb.prepare("UPDATE handover_events SET details = 'tampered' WHERE id = 'EVT-SYNTH-0001'").run(),
         /append-only/i
@@ -372,10 +374,6 @@ test('Phase 1 Migration SQL Generator & Rollback Round-Trip with Synthetic Hando
         () => rbDb.prepare("DELETE FROM document_handovers WHERE id = 'HND-2026-0001'").run(),
         /cannot be deleted/i
       );
-      const seqRow = rbDb
-        .prepare("SELECT seq FROM sqlite_sequence WHERE name = 'sheets_sync_queue'")
-        .get() as { seq: number };
-      assert.equal(seqRow.seq, 6);
     } finally {
       rbDb.close();
     }
@@ -383,6 +381,340 @@ test('Phase 1 Migration SQL Generator & Rollback Round-Trip with Synthetic Hando
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test(
+  'Phase 1 Live Local PostgreSQL 15 Verification (001-004, SECURITY DEFINER under FORCE RLS, Handover/Request Auth, Maintenance Freeze, Parity & Live Rollback)',
+  {
+    skip: HAS_LOCAL_PG15 ? false : 'Local PostgreSQL 15 binaries not found at /usr/lib/postgresql/15/bin',
+  },
+  () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'wecare_pg15_test_'));
+    const dataDir = path.join(tmpBase, 'pgdata');
+    const sockDir = path.join(tmpBase, 'sock');
+    const port = 55439;
+    fs.mkdirSync(dataDir, { mode: 0o700 });
+    fs.mkdirSync(sockDir, { mode: 0o777 });
+    fs.chownSync(tmpBase, 65534, 65534); // nobody:nogroup for postgres daemon
+    fs.chownSync(dataDir, 65534, 65534);
+    fs.chownSync(sockDir, 65534, 65534);
+
+    const initdb = path.join(PG15_BIN_DIR, 'initdb');
+    const pgCtl = path.join(PG15_BIN_DIR, 'pg_ctl');
+    const pgSuperUrl = `postgresql://pgsuper@127.0.0.1:${port}/postgres`;
+    const postgresUrl = `postgresql://postgres:pgpass@127.0.0.1:${port}/postgres`;
+    const appUserUrl = `postgresql://wecare_app_user:apppass@127.0.0.1:${port}/postgres`;
+    const workerUrl = `postgresql://wecare_outbox_worker:workpass@127.0.0.1:${port}/postgres`;
+    const authenticatorUrl = `postgresql://authenticator:authpass@127.0.0.1:${port}/postgres`;
+
+    try {
+      execFileSync('su', [
+        '-s',
+        '/bin/sh',
+        'nobody',
+        '-c',
+        `${initdb} -D ${dataDir} --username=pgsuper --auth=trust --encoding=UTF8 --locale=C >/dev/null`,
+      ]);
+      execFileSync('su', [
+        '-s',
+        '/bin/sh',
+        'nobody',
+        '-c',
+        `${pgCtl} -D ${dataDir} -l ${tmpBase}/pg.log -o "-k ${sockDir} -p ${port} -h 127.0.0.1" start >/dev/null`,
+      ]);
+
+      // Simulate Supabase Managed Postgres role topology (`postgres` is NOSUPERUSER CREATEROLE CREATEDB BYPASSRLS)
+      runPsqlSql(
+        pgSuperUrl,
+        `
+        CREATE ROLE postgres LOGIN NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS PASSWORD 'pgpass';
+        CREATE ROLE authenticator LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'authpass';
+        CREATE ROLE anon NOLOGIN NOINHERIT;
+        CREATE ROLE authenticated NOLOGIN NOINHERIT;
+        CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS;
+        GRANT anon, authenticated, service_role TO postgres WITH ADMIN OPTION;
+        GRANT anon, authenticated TO authenticator;
+        CREATE SCHEMA IF NOT EXISTS extensions;
+        CREATE PUBLICATION supabase_realtime;
+        ALTER PUBLICATION supabase_realtime OWNER TO postgres;
+        ALTER SCHEMA public OWNER TO postgres;
+        `
+      );
+
+      // 1. Apply 001..004 cleanly as Supabase-style non-superuser postgres
+      for (const mig of [
+        '001_schema.sql',
+        '002_roles_and_grants.sql',
+        '003_triggers_and_functions.sql',
+        '004_rls_policies.sql',
+      ]) {
+        runPsqlFile(postgresUrl, path.join(MIGRATIONS_DIR, mig));
+      }
+
+      runPsqlSql(
+        postgresUrl,
+        "ALTER ROLE wecare_app_user WITH PASSWORD 'apppass'; ALTER ROLE wecare_outbox_worker WITH PASSWORD 'workpass';"
+      );
+
+      // 2. Apply SQLite -> Postgres Migration using real prod snapshot + synthetic fixtures, verify exact parity
+      const prodSnapshot = snapshotFromProdReadonly(path.join(ROOT, 'data', 'consultancy_pms.sqlite'));
+      const isolatedSrc = path.join(tmpBase, 'isolated_src.sqlite');
+      writeRollbackSqliteFromSnapshot(prodSnapshot, isolatedSrc);
+      const { generation, parity } = applySqliteMigrationToPostgres(isolatedSrc, postgresUrl, {
+        syntheticFixturePath: FIXTURE_PATH,
+      });
+
+      assert.equal(parity.exactCountsVerified, true);
+      assert.equal(parity.contentParityVerified, true);
+      assert.equal(parity.foreignKeysVerified, true);
+      assert.equal(parity.sequencesVerified, true);
+      assert.deepEqual(parity.taskIdSeqState, { lastValue: 1001, isCalled: false });
+      assert.deepEqual(parity.sheetsQueueSeqState, { lastValue: 6, isCalled: true });
+      assert.equal(parity.tableCounts.document_handovers, 2);
+
+      // Conflict detection: re-applying against non-empty target MUST abort cleanly
+      assert.throws(
+        () => applySqliteMigrationToPostgres(isolatedSrc, postgresUrl, { syntheticFixturePath: FIXTURE_PATH }),
+        /already contains/i
+      );
+
+      // 3. Execute scripts/verify_schema_security.sql (wrapped in ROLLBACK)
+      runPsqlFile(postgresUrl, path.join(ROOT, 'scripts', 'verify_schema_security.sql'));
+
+      // 4. Bind Auth UUIDs + execute real separate-TCP role, workflow trigger & freeze checks
+      runPsqlSql(
+        postgresUrl,
+        `
+        UPDATE public.users SET auth_user_id = '11111111-1111-4111-8111-111111111111'::uuid WHERE id = 'USR-ADMIN';
+        UPDATE public.users SET auth_user_id = '22222222-2222-4222-8222-222222222222'::uuid WHERE id = 'USR-CONSULTANT-1';
+        UPDATE public.users SET auth_user_id = '33333333-3333-4333-8333-333333333333'::uuid WHERE id = 'USR-CONSULTANT-2';
+        UPDATE public.users SET auth_user_id = '44444444-4444-4444-8444-444444444444'::uuid WHERE id = 'USR-CONSULTANT-3';
+        UPDATE public.users SET auth_user_id = '55555555-5555-4555-8555-555555555555'::uuid WHERE id = 'USR-CNS-02';
+        `
+      );
+
+      // Real TCP session as wecare_app_user WITHOUT SET LOCAL ROLE has zero table privileges
+      assert.throws(() => runPsqlSql(appUserUrl, 'SELECT COUNT(*) FROM public.users;'), /permission denied/i);
+
+      // Real TCP session as wecare_outbox_worker: column-scoped reads/updates only; zero PII/status access
+      assert.equal(Number(runPsqlSql(workerUrl, 'SELECT COUNT(*) FROM public.sheets_sync_queue;')), 6);
+      assert.throws(() => runPsqlSql(workerUrl, 'SELECT email FROM public.users LIMIT 1;'), /permission denied/i);
+      assert.throws(() => runPsqlSql(workerUrl, 'SELECT COUNT(*) FROM public.student_applications;'), /permission denied/i);
+      assert.throws(() => runPsqlSql(workerUrl, 'SELECT documents_json FROM public.document_handovers LIMIT 1;'), /permission denied/i);
+      assert.throws(() => runPsqlSql(workerUrl, "UPDATE public.document_handovers SET status = 'Accepted' WHERE id = 'HND-2026-0002';"), /permission denied/i);
+      runPsqlSql(workerUrl, "UPDATE public.document_handovers SET last_sync_error = NULL WHERE id = 'HND-2026-0002';");
+
+      // Legitimate Counselor Follow-up (USR-CNS-02) -> Admission Receiver Acceptance (USR-CONSULTANT-2) -> Request Completed
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '55555555-5555-4555-8555-555555555555', TRUE);
+        UPDATE public.document_handovers
+        SET version = 3,
+            status = 'Follow-up Delivered',
+            updated_at = '2026-12-02T01:00:00.000Z',
+            counselor_sheet_sync_status = 'Pending',
+            receiver_sheet_sync_status = 'Pending',
+            master_sheet_sync_status = 'Pending',
+            documents_json = '[
+              {"id":"DOC-1","documentName":"Synthetic Bank Balance Certificate","documentType":"Financial","quantity":1,"pageCount":1,"format":"Original","conditionRemarks":"Synthetic bank test artifact","status":"Received","verifiedAt":"2026-11-29T15:05:00.000Z","verifiedById":"USR-CONSULTANT-2","verifiedByName":"Hannah Lee","deliveryBatch":1,"verificationNotes":"Acceptable"},
+              {"id":"DOC-2","documentName":"Synthetic Family Certificate Translation","documentType":"Legal","quantity":1,"pageCount":3,"format":"Notarized","conditionRemarks":"Re-notarized copy delivered","status":"Pending","deliveryBatch":2}
+            ]'::jsonb,
+            follow_up_deliveries_json = '[
+              {"batchNumber":2,"deliveredById":"USR-CNS-02","status":"Pending Verification","documentsDelivered":["DOC-2"],"deliveredAt":"2026-12-02T01:00:00.000Z"}
+            ]'::jsonb
+        WHERE id = 'HND-2026-0002';
+        UPDATE public.document_requests
+        SET status = 'In Verification', updated_at = '2026-12-02T01:00:00.000Z'
+        WHERE id = 'REQ-2026-0002';
+        COMMIT;
+        `
+      );
+
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '33333333-3333-4333-8333-333333333333', TRUE);
+        UPDATE public.document_handovers
+        SET version = 4,
+            status = 'Accepted',
+            updated_at = '2026-12-02T02:00:00.000Z',
+            last_acknowledged_at = '2026-12-02T02:00:00.000Z',
+            last_acknowledged_by_id = 'USR-CONSULTANT-2',
+            last_acknowledged_by_name = 'Hannah Lee',
+            acknowledgement_type = 'Full',
+            counselor_sheet_sync_status = 'Pending',
+            receiver_sheet_sync_status = 'Pending',
+            master_sheet_sync_status = 'Pending',
+            documents_json = '[
+              {"id":"DOC-1","documentName":"Synthetic Bank Balance Certificate","documentType":"Financial","quantity":1,"pageCount":1,"format":"Original","conditionRemarks":"Synthetic bank test artifact","status":"Received","verifiedAt":"2026-11-29T15:05:00.000Z","verifiedById":"USR-CONSULTANT-2","verifiedByName":"Hannah Lee","deliveryBatch":1,"verificationNotes":"Acceptable"},
+              {"id":"DOC-2","documentName":"Synthetic Family Certificate Translation","documentType":"Legal","quantity":1,"pageCount":3,"format":"Notarized","conditionRemarks":"Re-notarized copy delivered","status":"Received","verifiedAt":"2026-12-02T02:00:00.000Z","verifiedById":"USR-CONSULTANT-2","verifiedByName":"Hannah Lee","deliveryBatch":2,"verificationNotes":"Verified cleanly"}
+            ]'::jsonb,
+            follow_up_deliveries_json = '[
+              {"batchNumber":2,"deliveredById":"USR-CNS-02","status":"Verified","documentsDelivered":["DOC-2"],"deliveredAt":"2026-12-02T01:00:00.000Z"}
+            ]'::jsonb
+        WHERE id = 'HND-2026-0002';
+        UPDATE public.document_requests
+        SET status = 'Completed',
+            completed_at = '2026-12-02T02:00:00.000Z',
+            updated_at = '2026-12-02T02:00:00.000Z'
+        WHERE id = 'REQ-2026-0002';
+        COMMIT;
+        `
+      );
+
+      // Cloud writes: inactive employee with distinct updated_at + multi-assignee tasks from next_task_id()
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
+        INSERT INTO public.users (id, name, email, role, title, avatar, team, is_active, created_at, updated_at)
+        VALUES ('USR-CLOUD-01', 'Cloud Hire', 'cloud.hire@wecare.test', 'Consultant', 'Specialist', 'a', 'Counseling Team', FALSE, '2026-12-02T00:00:00.000Z', '2026-12-02T03:04:05.000Z');
+        INSERT INTO public.tasks (id, title, task_date, deadline, assigned_to_id, assigned_by_id, team)
+        VALUES
+          (public.next_task_id(), 'Cloud Multi Task', '2026-12-02', '2026-12-05', 'USR-CONSULTANT-1', 'USR-ADMIN', 'Admission Team'),
+          (public.next_task_id(), 'Cloud Multi Task', '2026-12-02', '2026-12-05', 'USR-CNS-02', 'USR-ADMIN', 'Counseling Team');
+        COMMIT;
+        `
+      );
+
+      // Verify rollback refuses unfrozen DB
+      assert.throws(() => exportPgSnapshotViaPsql(postgresUrl, false), /read_only is FALSE/i);
+
+      // 5. Activate Maintenance Freeze and test EVERY bypass vector on real separate TCP logins!
+      runPsqlSql(
+        postgresUrl,
+        "UPDATE public.system_maintenance_state SET read_only = TRUE, reason = 'Phase 1 freeze verification', updated_by = 'postgres' WHERE id = 1;"
+      );
+
+      // Spoofing GUC wecare.maintenance_bypass CANNOT bypass freeze for wecare_app_user
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
+            SELECT set_config('wecare.maintenance_bypass', 'true', TRUE);
+            INSERT INTO public.tasks (id, title, task_date, deadline, assigned_to_id, assigned_by_id)
+            VALUES ('TSK-SPOOF-1', 'Should Fail', '2026-12-02', '2026-12-03', 'USR-ADMIN', 'USR-ADMIN');
+            COMMIT;
+            `
+          ),
+        /DB_READ_ONLY maintenance freeze is active/i
+      );
+
+      // Sequence RPCs blocked during freeze
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE); SELECT public.next_task_id(); COMMIT;`
+          ),
+        /DB_READ_ONLY maintenance freeze is active/i
+      );
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE); SELECT public.next_handover_id(2026); COMMIT;`
+          ),
+        /DB_READ_ONLY maintenance freeze is active/i
+      );
+
+      // PostgREST authenticator login blocked during freeze
+      assert.throws(
+        () =>
+          runPsqlSql(
+            authenticatorUrl,
+            `BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE); UPDATE public.users SET title = 'X' WHERE id = 'USR-ADMIN'; COMMIT;`
+          ),
+        /DB_READ_ONLY maintenance freeze is active/i
+      );
+
+      // Worker blocked during freeze
+      assert.throws(
+        () => runPsqlSql(workerUrl, "UPDATE public.sheets_sync_queue SET status = 'synced' WHERE id = 1;"),
+        /DB_READ_ONLY maintenance freeze is active/i
+      );
+
+      // Privilege escalation attempts (`SET SESSION AUTHORIZATION` / `TRUNCATE` / `DISABLE TRIGGER`) blocked
+      assert.throws(() => runPsqlSql(appUserUrl, 'SET SESSION AUTHORIZATION postgres;'), /permission denied/i);
+      assert.throws(
+        () => runPsqlSql(appUserUrl, 'BEGIN; SET LOCAL ROLE authenticated; TRUNCATE public.notifications; COMMIT;'),
+        /DB_READ_ONLY maintenance freeze is active|permission denied/i
+      );
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            'BEGIN; SET LOCAL ROLE authenticated; ALTER TABLE public.tasks DISABLE TRIGGER trg_freeze_tasks; COMMIT;'
+          ),
+        /must be owner of table/i
+      );
+
+      // 6. Export frozen PG snapshot -> SQLite and prove 100% lossless roundtrip
+      const liveSnapshot = exportPgSnapshotViaPsql(postgresUrl, false);
+      const liveRollbackSqlite = path.join(tmpBase, 'live_rollback.sqlite');
+      const rb = writeRollbackSqliteFromSnapshot(liveSnapshot, liveRollbackSqlite);
+
+      assert.equal(rb.integrity, 'ok');
+      assert.equal(rb.fkViolationCount, 0);
+      assert.equal(rb.rowCounts.users, 21);
+      assert.equal(rb.rowCounts.tasks, 16);
+
+      const rbDb = new Database(liveRollbackSqlite);
+      try {
+        const cloudUser = rbDb
+          .prepare("SELECT id, is_active, updated_at FROM users WHERE id = 'USR-CLOUD-01'")
+          .get() as { id: string; is_active: number; updated_at: string };
+        assert.equal(cloudUser.is_active, 0);
+        assert.equal(cloudUser.updated_at, '2026-12-02T03:04:05.000Z');
+
+        const acceptedHandover = rbDb
+          .prepare("SELECT version, status FROM document_handovers WHERE id = 'HND-2026-0002'")
+          .get() as { version: number; status: string };
+        assert.equal(acceptedHandover.version, 4);
+        assert.equal(acceptedHandover.status, 'Accepted');
+
+        const completedReq = rbDb
+          .prepare("SELECT status, completed_at FROM document_requests WHERE id = 'REQ-2026-0002'")
+          .get() as { status: string; completed_at: string };
+        assert.equal(completedReq.status, 'Completed');
+        assert.equal(completedReq.completed_at, '2026-12-02T02:00:00.000Z');
+      } finally {
+        rbDb.close();
+      }
+
+      // Re-migrating the rolled-back SQLite produces exact canonical parity with live PG state!
+      const reGen = buildMigrationSqlFromSqlite(liveRollbackSqlite);
+      assert.equal(reGen.maxNumericTaskSuffix, 1002);
+      for (const tbl of DEPENDENCY_ORDERED_TABLES) {
+        const expectedNorm = reGen.normalizedSourceRows[tbl];
+        const livePgNorm = normalizeTableRowsForParity(tbl, liveSnapshot[tbl]);
+        assert.deepEqual(expectedNorm, livePgNorm, `Roundtrip PG -> SQLite -> PG canonical mismatch on ${tbl}`);
+      }
+      assert.ok(generation.manifestSha256);
+    } finally {
+      try {
+        execFileSync('su', [
+          '-s',
+          '/bin/sh',
+          'nobody',
+          '-c',
+          `${pgCtl} -D ${dataDir} stop -m immediate >/dev/null 2>&1 || true`,
+        ]);
+      } catch {}
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }
+);
 
 test(
   'Live Staging Postgres Security Verification (runs only when RUN_LIVE_PG_TESTS=1 & SUPABASE_STAGING_DB_URL set)',

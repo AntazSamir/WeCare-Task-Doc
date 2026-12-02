@@ -7,12 +7,14 @@
  *   3. Dependency-ordered transactional SQL emission covering all 22 tables +
  *      runtime-migrated columns, boolean/JSONB/timestamp coercion, and sequence
  *      calibration (`task_id_seq`, `sheets_sync_queue` identity, handover sequences).
- *   4. Optional `--include-synthetic-fixtures <path>` ONLY for Staging tests of
- *      currently empty handover & outbox tables.
- *   5. `--dry-run` emits deterministic SQL & checksum manifest offline without
- *      requiring a live Postgres database. `--apply` executes against
- *      `SUPABASE_STAGING_DB_URL` via `psql -v ON_ERROR_STOP=1` and verifies
- *      100% row-count & content parity.
+ *   4. Strict conflict handling: NEVER uses `ON CONFLICT DO NOTHING`. Performs
+ *      in-memory PK/unique pre-flight checks on source data and non-empty target
+ *      table checks before applying so duplicate/conflicting rows abort loudly.
+ *   5. Post-migration parity verification checks:
+ *      - Exact row count match (`pgCount === expectedCount`) on every table
+ *      - Content-level canonical row & SHA-256 parity across all 22 tables
+ *      - Zero unvalidated foreign keys in PostgreSQL (`pg_constraint`)
+ *      - Sequence state calibration (`task_id_seq`, `sheets_sync_queue` identity)
  */
 
 import Database from 'better-sqlite3';
@@ -50,7 +52,32 @@ export const DEPENDENCY_ORDERED_TABLES = [
 
 export type DomainTable = (typeof DEPENDENCY_ORDERED_TABLES)[number];
 
-interface ColumnSpec {
+export const PRIMARY_KEY_COLUMNS: Record<DomainTable, string[]> = {
+  users: ['id'],
+  universities: ['id'],
+  admission_intakes: ['id'],
+  university_programs: ['id'],
+  university_refund_policies: ['university_id'],
+  university_bank_accounts: ['id'],
+  university_documents: ['id'],
+  intake_projects: ['id'],
+  project_consultants: ['project_id', 'user_id'],
+  student_applications: ['id'],
+  intake_student_applications: ['id'],
+  tasks: ['id'],
+  notifications: ['id'],
+  audit_logs: ['id'],
+  google_sheets_config: ['id'],
+  handover_sequences: ['year'],
+  handover_request_sequences: ['year'],
+  document_handovers: ['id'],
+  handover_events: ['id'],
+  document_requests: ['id'],
+  sheets_sync_queue: ['id'],
+  google_sheet_tab_rows: ['spreadsheet_id', 'worksheet_title', 'handover_id'],
+};
+
+export interface ColumnSpec {
   pgType: 'text' | 'int' | 'bool' | 'jsonb' | 'timestamptz';
   nullable?: boolean;
   defaultSql?: string;
@@ -68,6 +95,7 @@ export const TABLE_SCHEMAS: Record<DomainTable, Record<string, ColumnSpec>> = {
     team: { pgType: 'text', defaultSql: `'Admission Team'` },
     is_active: { pgType: 'bool', defaultSql: 'TRUE' },
     created_at: { pgType: 'timestamptz' },
+    updated_at: { pgType: 'timestamptz' },
   },
   universities: {
     id: { pgType: 'text' },
@@ -395,6 +423,17 @@ export const TABLE_SCHEMAS: Record<DomainTable, Record<string, ColumnSpec>> = {
   },
 };
 
+export function resolvePsqlBin(): string {
+  if (process.env.PSQL_BIN && fs.existsSync(process.env.PSQL_BIN)) {
+    return process.env.PSQL_BIN;
+  }
+  const debianPg15 = '/usr/lib/postgresql/15/bin/psql';
+  if (fs.existsSync(debianPg15)) {
+    return debianPg15;
+  }
+  return 'psql';
+}
+
 function pgEscapeLiteral(val: string): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
@@ -405,7 +444,7 @@ function toPgLiteral(val: unknown, spec: ColumnSpec): string {
   }
   switch (spec.pgType) {
     case 'bool': {
-      const truthy = val === true || val === 1 || val === '1' || val === 'true';
+      const truthy = val === true || val === 1 || val === '1' || val === 'true' || val === 't';
       return truthy ? 'TRUE' : 'FALSE';
     }
     case 'int': {
@@ -416,7 +455,6 @@ function toPgLiteral(val: unknown, spec: ColumnSpec): string {
     case 'jsonb': {
       let jsonStr: string;
       if (typeof val === 'string') {
-        // Validate JSON before emitting
         JSON.parse(val);
         jsonStr = val;
       } else {
@@ -435,9 +473,127 @@ function toPgLiteral(val: unknown, spec: ColumnSpec): string {
   }
 }
 
+function sortJsonDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonDeep);
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      out[k] = sortJsonDeep((value as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function normalizeCanonicalValue(val: unknown, spec: ColumnSpec): unknown {
+  if (val === undefined || val === null) {
+    if (spec.defaultSql === 'TRUE') return true;
+    if (spec.defaultSql === 'FALSE') return false;
+    if (spec.defaultSql && spec.defaultSql.startsWith("'") && spec.defaultSql.endsWith("'")) {
+      return spec.defaultSql.slice(1, -1);
+    }
+    return null;
+  }
+
+  switch (spec.pgType) {
+    case 'bool':
+      return val === true || val === 1 || val === '1' || val === 'true' || val === 't';
+    case 'int': {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.trunc(n) : null;
+    }
+    case 'jsonb': {
+      const parsed = typeof val === 'string' ? JSON.parse(val) : val;
+      return JSON.stringify(sortJsonDeep(parsed));
+    }
+    case 'timestamptz': {
+      const raw = String(val).trim();
+      if (!raw) return null;
+      const ms = Date.parse(raw);
+      return Number.isFinite(ms) ? new Date(ms).toISOString() : raw;
+    }
+    case 'text':
+    default:
+      return String(val);
+  }
+}
+
+export function normalizeTableRowsForParity(
+  table: DomainTable,
+  rawRows: Record<string, any>[]
+): Array<Record<string, unknown>> {
+  const schema = TABLE_SCHEMAS[table];
+  const cols = Object.keys(schema);
+  const pkCols = PRIMARY_KEY_COLUMNS[table];
+
+  const normalized = rawRows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const col of cols) {
+      let rawVal = row[col];
+      if (table === 'users' && col === 'updated_at' && (rawVal === undefined || rawVal === null)) {
+        rawVal = row.created_at;
+      }
+      out[col] = normalizeCanonicalValue(rawVal, schema[col]);
+    }
+    return out;
+  });
+
+  normalized.sort((a, b) => {
+    for (const pk of pkCols) {
+      const av = String(a[pk] ?? '');
+      const bv = String(b[pk] ?? '');
+      if (av < bv) return -1;
+      if (av > bv) return 1;
+    }
+    return 0;
+  });
+
+  return normalized;
+}
+
+function checkSourceConflicts(table: DomainTable, rows: Record<string, any>[]): void {
+  const pkCols = PRIMARY_KEY_COLUMNS[table];
+  const seenPk = new Set<string>();
+  const seenEmails = new Set<string>();
+  const seenIntakeStudentPairs = new Set<string>();
+
+  for (const row of rows) {
+    const pkKey = pkCols.map((c) => String(row[c] ?? '')).join('|');
+    if (seenPk.has(pkKey)) {
+      throw new Error(`Pre-flight conflict in public.${table}: duplicate primary key "${pkKey}"`);
+    }
+    seenPk.add(pkKey);
+
+    if (table === 'users') {
+      const email = String(row.email ?? '').trim().toLowerCase();
+      if (!email.includes('@')) {
+        throw new Error(`Invalid email for user id "${row.id}" during migration pre-check.`);
+      }
+      if (seenEmails.has(email)) {
+        throw new Error(`Pre-flight conflict in public.users: duplicate normalized email "${email}"`);
+      }
+      seenEmails.add(email);
+    }
+
+    if (table === 'intake_student_applications') {
+      const pairKey = `${String(row.project_id ?? '')}|${String(row.student_id ?? '')}`;
+      if (seenIntakeStudentPairs.has(pairKey)) {
+        throw new Error(
+          `Pre-flight conflict in public.intake_student_applications: duplicate (project_id, student_id) "${pairKey}"`
+        );
+      }
+      seenIntakeStudentPairs.add(pairKey);
+    }
+  }
+}
+
 export interface MigrationGenerationResult {
   sql: string;
   tableCounts: Record<DomainTable, number>;
+  normalizedSourceRows: Record<DomainTable, Array<Record<string, unknown>>>;
+  tableChecksums: Record<DomainTable, string>;
   maxNumericTaskSuffix: number;
   maxSheetsQueueId: number;
   manifestSha256: string;
@@ -450,7 +606,9 @@ export function buildMigrationSqlFromSqlite(
   const src = new Database(sqlitePath, { readonly: true, fileMustExist: true });
   try {
     const discovered = (
-      src.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>
+      src
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .all() as Array<{ name: string }>
     ).map((r) => r.name);
 
     for (const expectedTable of DEPENDENCY_ORDERED_TABLES) {
@@ -459,19 +617,26 @@ export function buildMigrationSqlFromSqlite(
       }
     }
 
+    const fkViolations = src.pragma('foreign_key_check') as unknown[];
+    if (fkViolations.length > 0) {
+      throw new Error(`Source SQLite failed foreign_key_check with ${fkViolations.length} violation(s).`);
+    }
+
     const syntheticData: Record<string, any[]> = options?.syntheticFixturePath
       ? JSON.parse(fs.readFileSync(options.syntheticFixturePath, 'utf8'))
       : {};
 
     const lines: string[] = [
-      '-- Auto-generated by scripts/migrate_sqlite_to_pg.ts',
+      '-- Auto-generated by scripts/migrate_sqlite_to_pg.ts (strict conflict-failing inserts)',
       `-- Source tables: ${DEPENDENCY_ORDERED_TABLES.length}`,
       'BEGIN;',
-      'SET LOCAL lock_timeout = \'10s\';',
+      "SET LOCAL lock_timeout = '10s';",
       '',
     ];
 
     const tableCounts = {} as Record<DomainTable, number>;
+    const normalizedSourceRows = {} as Record<DomainTable, Array<Record<string, unknown>>>;
+    const tableChecksums = {} as Record<DomainTable, string>;
     let maxNumericTaskSuffix = 1000;
     let maxSheetsQueueId = 0;
 
@@ -480,9 +645,29 @@ export function buildMigrationSqlFromSqlite(
       const cols = Object.keys(schema);
       const sqliteRows = src.prepare(`SELECT * FROM "${table}"`).all() as Record<string, any>[];
       const fixtureRows = Array.isArray(syntheticData[table]) ? syntheticData[table] : [];
-      const rows = sqliteRows.length === 0 && fixtureRows.length > 0 ? fixtureRows : sqliteRows;
+      const rows = (sqliteRows.length === 0 && fixtureRows.length > 0 ? fixtureRows : sqliteRows).map((r) => ({ ...r }));
+
+      if (table === 'users') {
+        for (const row of rows) {
+          if (options?.failOnNonEmptyEmailErrors !== false) {
+            row.email = String(row.email || '').trim().toLowerCase();
+          }
+          if (row.updated_at === undefined || row.updated_at === null) {
+            row.updated_at = row.created_at;
+          }
+          if (row.is_active === undefined || row.is_active === null) {
+            row.is_active = 1;
+          }
+        }
+      }
+
+      checkSourceConflicts(table, rows);
 
       tableCounts[table] = rows.length;
+      const normRows = normalizeTableRowsForParity(table, rows);
+      normalizedSourceRows[table] = normRows;
+      tableChecksums[table] = crypto.createHash('sha256').update(JSON.stringify(normRows)).digest('hex');
+
       if (rows.length === 0) {
         lines.push(`-- Table public.${table}: 0 rows`);
         continue;
@@ -492,13 +677,6 @@ export function buildMigrationSqlFromSqlite(
       const colListSql = cols.map((c) => `"${c}"`).join(', ');
 
       for (const row of rows) {
-        if (table === 'users' && options?.failOnNonEmptyEmailErrors !== false) {
-          const email = String(row.email || '').trim().toLowerCase();
-          if (!email.includes('@')) {
-            throw new Error(`Invalid email for user id "${row.id}" during migration pre-check.`);
-          }
-          row.email = email;
-        }
         if (table === 'tasks' && typeof row.id === 'string') {
           const m = row.id.match(/^TSK-(\d+)$/);
           if (m) {
@@ -510,12 +688,11 @@ export function buildMigrationSqlFromSqlite(
         }
 
         const valuesSql = cols.map((c) => toPgLiteral(row[c], schema[c])).join(', ');
-        lines.push(`INSERT INTO public.${table} (${colListSql}) VALUES (${valuesSql}) ON CONFLICT DO NOTHING;`);
+        lines.push(`INSERT INTO public.${table} (${colListSql}) VALUES (${valuesSql});`);
       }
       lines.push('');
     }
 
-    // Calibrate sequences cleanly
     const nextTaskStart = maxNumericTaskSuffix + 1;
     lines.push(`SELECT pg_catalog.setval('public.task_id_seq', ${nextTaskStart}, false);`);
     if (maxSheetsQueueId > 0) {
@@ -528,12 +705,182 @@ export function buildMigrationSqlFromSqlite(
     const sql = lines.join('\n') + '\n';
     const manifestSha256 = crypto
       .createHash('sha256')
-      .update(JSON.stringify({ tableCounts, maxNumericTaskSuffix, maxSheetsQueueId }))
+      .update(JSON.stringify({ tableCounts, tableChecksums, maxNumericTaskSuffix, maxSheetsQueueId }))
       .digest('hex');
 
-    return { sql, tableCounts, maxNumericTaskSuffix, maxSheetsQueueId, manifestSha256 };
+    return {
+      sql,
+      tableCounts,
+      normalizedSourceRows,
+      tableChecksums,
+      maxNumericTaskSuffix,
+      maxSheetsQueueId,
+      manifestSha256,
+    };
   } finally {
     src.close();
+  }
+}
+
+export interface PostgresParityReport {
+  exactCountsVerified: boolean;
+  contentParityVerified: boolean;
+  foreignKeysVerified: boolean;
+  sequencesVerified: boolean;
+  tableCounts: Record<DomainTable, number>;
+  pgTableChecksums: Record<DomainTable, string>;
+  taskIdSeqState: { lastValue: number; isCalled: boolean };
+  sheetsQueueSeqState: { lastValue: number; isCalled: boolean } | null;
+}
+
+export function verifyPostgresMigrationParity(
+  dbUrl: string,
+  expected: MigrationGenerationResult
+): PostgresParityReport {
+  const psql = resolvePsqlBin();
+  const tableCounts = {} as Record<DomainTable, number>;
+  const pgTableChecksums = {} as Record<DomainTable, string>;
+
+  for (const t of DEPENDENCY_ORDERED_TABLES) {
+    const rawJson = execFileSync(
+      psql,
+      [dbUrl, '-t', '-A', '-c', `SELECT COALESCE(json_agg(t), '[]'::json) FROM public.${t} t;`],
+      { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }
+    ).trim();
+    const pgRawRows = (rawJson ? JSON.parse(rawJson) : []) as Record<string, any>[];
+    const pgNormRows = normalizeTableRowsForParity(t, pgRawRows);
+
+    tableCounts[t] = pgNormRows.length;
+    if (pgNormRows.length !== expected.tableCounts[t]) {
+      throw new Error(
+        `Exact row count parity failed for public.${t}: Postgres=${pgNormRows.length}, Expected=${expected.tableCounts[t]}`
+      );
+    }
+
+    const pgChecksum = crypto.createHash('sha256').update(JSON.stringify(pgNormRows)).digest('hex');
+    pgTableChecksums[t] = pgChecksum;
+    if (pgChecksum !== expected.tableChecksums[t]) {
+      const expRows = expected.normalizedSourceRows[t];
+      for (let i = 0; i < expRows.length; i++) {
+        const er = expRows[i];
+        const pr = pgNormRows[i];
+        for (const col of Object.keys(TABLE_SCHEMAS[t])) {
+          if (er[col] !== pr[col]) {
+            throw new Error(
+              `Content parity mismatch in public.${t} row[${i}] column "${col}": Expected=${JSON.stringify(er[col])}, Postgres=${JSON.stringify(pr[col])}`
+            );
+          }
+        }
+      }
+      throw new Error(`Content checksum mismatch in public.${t}: Expected=${expected.tableChecksums[t]}, Postgres=${pgChecksum}`);
+    }
+  }
+
+  // Validate all FK constraints in public schema are validated (convalidated = true)
+  const unvalidatedFks = execFileSync(
+    psql,
+    [
+      dbUrl,
+      '-t',
+      '-A',
+      '-c',
+      "SELECT COUNT(*) FROM pg_constraint WHERE contype = 'f' AND NOT convalidated AND connamespace = 'public'::regnamespace;",
+    ],
+    { encoding: 'utf8' }
+  ).trim();
+  if (parseInt(unvalidatedFks, 10) !== 0) {
+    throw new Error(`PostgreSQL reported ${unvalidatedFks} unvalidated foreign key constraint(s) in schema public.`);
+  }
+
+  // Validate sequence state for task_id_seq and sheets_sync_queue identity
+  const taskSeqOut = execFileSync(
+    psql,
+    [dbUrl, '-t', '-A', '-F', '|', '-c', 'SELECT last_value, is_called FROM public.task_id_seq;'],
+    { encoding: 'utf8' }
+  ).trim();
+  const [taskLastStr, taskCalledStr] = taskSeqOut.split('|');
+  const taskLastValue = parseInt(taskLastStr, 10);
+  const taskIsCalled = taskCalledStr === 't' || taskCalledStr === 'true';
+  const expectedTaskStart = expected.maxNumericTaskSuffix + 1;
+  if (taskLastValue !== expectedTaskStart || taskIsCalled !== false) {
+    throw new Error(
+      `Sequence parity failed for public.task_id_seq: last_value=${taskLastValue}, is_called=${taskIsCalled}; expected (${expectedTaskStart}, false)`
+    );
+  }
+
+  let sheetsQueueSeqState: { lastValue: number; isCalled: boolean } | null = null;
+  if (expected.maxSheetsQueueId > 0) {
+    const queueSeqOut = execFileSync(
+      psql,
+      [
+        dbUrl,
+        '-t',
+        '-A',
+        '-F',
+        '|',
+        '-c',
+        "SELECT s.last_value, s.is_called FROM pg_catalog.pg_get_serial_sequence('public.sheets_sync_queue', 'id') AS seq_name, LATERAL (SELECT last_value, is_called FROM public.sheets_sync_queue_id_seq) s;",
+      ],
+      { encoding: 'utf8' }
+    ).trim();
+    const [qLastStr, qCalledStr] = queueSeqOut.split('|');
+    const qLastValue = parseInt(qLastStr, 10);
+    const qIsCalled = qCalledStr === 't' || qCalledStr === 'true';
+    if (qLastValue !== expected.maxSheetsQueueId || qIsCalled !== true) {
+      throw new Error(
+        `Sequence parity failed for sheets_sync_queue_id_seq: last_value=${qLastValue}, is_called=${qIsCalled}; expected (${expected.maxSheetsQueueId}, true)`
+      );
+    }
+    sheetsQueueSeqState = { lastValue: qLastValue, isCalled: qIsCalled };
+  }
+
+  return {
+    exactCountsVerified: true,
+    contentParityVerified: true,
+    foreignKeysVerified: true,
+    sequencesVerified: true,
+    tableCounts,
+    pgTableChecksums,
+    taskIdSeqState: { lastValue: taskLastValue, isCalled: taskIsCalled },
+    sheetsQueueSeqState,
+  };
+}
+
+export function applySqliteMigrationToPostgres(
+  sqlitePath: string,
+  dbUrl: string,
+  options?: { syntheticFixturePath?: string; outSqlPath?: string }
+): { generation: MigrationGenerationResult; parity: PostgresParityReport } {
+  const psql = resolvePsqlBin();
+  const generation = buildMigrationSqlFromSqlite(sqlitePath, {
+    syntheticFixturePath: options?.syntheticFixturePath,
+  });
+
+  // Pre-flight target non-empty check so we fail cleanly before attempting INSERTs
+  for (const t of DEPENDENCY_ORDERED_TABLES) {
+    const targetCountStr = execFileSync(
+      psql,
+      [dbUrl, '-t', '-A', '-c', `SELECT COUNT(*) FROM public.${t};`],
+      { encoding: 'utf8' }
+    ).trim();
+    const targetCount = parseInt(targetCountStr, 10);
+    if (targetCount > 0) {
+      throw new Error(
+        `Pre-flight conflict: target table public.${t} already contains ${targetCount} row(s). Refusing to overwrite or skip conflicts silently.`
+      );
+    }
+  }
+
+  const sqlFile = options?.outSqlPath || path.join(os.tmpdir(), `wecare_mig_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.sql`);
+  fs.writeFileSync(sqlFile, generation.sql, { mode: 0o600 });
+  try {
+    execFileSync(psql, [dbUrl, '-v', 'ON_ERROR_STOP=1', '-f', sqlFile], { stdio: 'inherit' });
+    const parity = verifyPostgresMigrationParity(dbUrl, generation);
+    return { generation, parity };
+  } finally {
+    if (!options?.outSqlPath) {
+      try { fs.unlinkSync(sqlFile); } catch {}
+    }
   }
 }
 
@@ -561,7 +908,7 @@ if (invokedDirectly) {
   const inputPath = String(opts.backup || '');
   if (!inputPath) {
     console.error(
-      'Usage: migrate_sqlite_to_pg.ts --backup <sqlite-or-enc-file> [--key-file <file>] [--include-synthetic-fixtures <json>] [--out <sql-file>] [--dry-run | --apply]'
+      'Usage: migrate_sqlite_to_pg.ts --backup <sqlite-or-enc-file> [--key-file <file>] [--include-synthetic-fixtures <json>] [--out <sql-file>] [--pg-url <url>] [--dry-run | --apply]'
     );
     process.exit(2);
   }
@@ -570,59 +917,56 @@ if (invokedDirectly) {
   try {
     let sqliteSource = inputPath;
     if (inputPath.endsWith('.enc')) {
-      const passphrase = process.env.WECARE_BACKUP_KEY || fs.readFileSync(String(opts['key-file'] || '/root/.wecare-pms-backups/.backup.key'), 'utf8').trim();
+      const passphrase =
+        process.env.WECARE_BACKUP_KEY ||
+        fs.readFileSync(String(opts['key-file'] || '/root/.wecare-pms-backups/.backup.key'), 'utf8').trim();
       tempSqlite = path.join(os.tmpdir(), `wecare_mig_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.sqlite`);
       decryptFileGCM(inputPath, tempSqlite, passphrase);
       sqliteSource = tempSqlite;
     }
 
-    const result = buildMigrationSqlFromSqlite(sqliteSource, {
-      syntheticFixturePath: opts['include-synthetic-fixtures'] ? String(opts['include-synthetic-fixtures']) : undefined,
-    });
-
-    if (opts.out) {
-      fs.writeFileSync(String(opts.out), result.sql, { mode: 0o600 });
-    }
-
     if (opts.apply) {
-      const dbUrl = process.env.SUPABASE_STAGING_DB_URL;
+      const dbUrl = String(opts['pg-url'] || process.env.SUPABASE_STAGING_DB_URL || '');
       if (!dbUrl) {
-        throw new Error('SUPABASE_STAGING_DB_URL is required when --apply is set.');
+        throw new Error('SUPABASE_STAGING_DB_URL (or --pg-url) is required when --apply is set.');
       }
-      const sqlFile = opts.out ? String(opts.out) : path.join(os.tmpdir(), `wecare_mig_${Date.now()}.sql`);
-      if (!opts.out) fs.writeFileSync(sqlFile, result.sql, { mode: 0o600 });
-      try {
-        execFileSync('psql', [dbUrl, '-v', 'ON_ERROR_STOP=1', '-f', sqlFile], { stdio: 'inherit' });
-        // Post-load row count verification
-        for (const t of DEPENDENCY_ORDERED_TABLES) {
-          const pgCountOut = execFileSync(
-            'psql',
-            [dbUrl, '-t', '-A', '-c', `SELECT COUNT(*) FROM public.${t};`],
-            { encoding: 'utf8' }
-          ).trim();
-          const pgCount = parseInt(pgCountOut, 10);
-          if (pgCount < result.tableCounts[t]) {
-            throw new Error(`Parity check failed for public.${t}: Postgres=${pgCount}, Expected>=${result.tableCounts[t]}`);
-          }
-        }
-      } finally {
-        if (!opts.out) {
-          try { fs.unlinkSync(sqlFile); } catch {}
-        }
+      const { generation, parity } = applySqliteMigrationToPostgres(sqliteSource, dbUrl, {
+        syntheticFixturePath: opts['include-synthetic-fixtures'] ? String(opts['include-synthetic-fixtures']) : undefined,
+        outSqlPath: opts.out ? String(opts.out) : undefined,
+      });
+      console.log(
+        JSON.stringify({
+          ok: true,
+          mode: 'applied',
+          tableCounts: parity.tableCounts,
+          exactCountsVerified: parity.exactCountsVerified,
+          contentParityVerified: parity.contentParityVerified,
+          foreignKeysVerified: parity.foreignKeysVerified,
+          sequencesVerified: parity.sequencesVerified,
+          taskIdSeqState: parity.taskIdSeqState,
+          sheetsQueueSeqState: parity.sheetsQueueSeqState,
+          manifestSha256: generation.manifestSha256,
+        })
+      );
+    } else {
+      const result = buildMigrationSqlFromSqlite(sqliteSource, {
+        syntheticFixturePath: opts['include-synthetic-fixtures'] ? String(opts['include-synthetic-fixtures']) : undefined,
+      });
+      if (opts.out) {
+        fs.writeFileSync(String(opts.out), result.sql, { mode: 0o600 });
       }
+      console.log(
+        JSON.stringify({
+          ok: true,
+          mode: 'dry-run',
+          tableCounts: result.tableCounts,
+          maxNumericTaskSuffix: result.maxNumericTaskSuffix,
+          maxSheetsQueueId: result.maxSheetsQueueId,
+          manifestSha256: result.manifestSha256,
+          sqlBytes: Buffer.byteLength(result.sql, 'utf8'),
+        })
+      );
     }
-
-    console.log(
-      JSON.stringify({
-        ok: true,
-        mode: opts.apply ? 'applied' : 'dry-run',
-        tableCounts: result.tableCounts,
-        maxNumericTaskSuffix: result.maxNumericTaskSuffix,
-        maxSheetsQueueId: result.maxSheetsQueueId,
-        manifestSha256: result.manifestSha256,
-        sqlBytes: Buffer.byteLength(result.sql, 'utf8'),
-      })
-    );
   } finally {
     if (tempSqlite) {
       try { fs.unlinkSync(tempSqlite); } catch {}

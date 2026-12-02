@@ -8,7 +8,8 @@
 
 BEGIN;
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- Note: Supabase installs extensions into the `extensions` schema automatically;
+-- none of the schema tables/functions below require creating extensions in `public`.
 
 -- ----------------------------------------------------------------------------
 -- 1. Core Identity & Team Roster (Users)

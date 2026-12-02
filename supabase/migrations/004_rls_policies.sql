@@ -93,8 +93,8 @@ BEGIN
     EXECUTE format(
       'CREATE POLICY migrator_full_access ON public.%I
        FOR ALL TO wecare_migrator
-       USING (pg_catalog.current_user = ''wecare_migrator'')
-       WITH CHECK (pg_catalog.current_user = ''wecare_migrator'');',
+       USING (CURRENT_USER = ''wecare_migrator'')
+       WITH CHECK (CURRENT_USER = ''wecare_migrator'');',
       v_table
     );
   END LOOP;
