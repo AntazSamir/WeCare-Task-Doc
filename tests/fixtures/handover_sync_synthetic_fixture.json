@@ -1,0 +1,397 @@
+{
+  "description": "Synthetic non-PII handover & synchronization fixture for STAGING testing ONLY. Never load into Production.",
+  "handover_sequences": [
+    { "year": 2026, "last_seq": 2 }
+  ],
+  "handover_request_sequences": [
+    { "year": 2026, "last_seq": 3 }
+  ],
+  "document_handovers": [
+    {
+      "id": "HND-2026-0001",
+      "version": 2,
+      "student_id": "STU-2027-001",
+      "counselor_id": "USR-CONSULTANT-3",
+      "counselor_name": "David Kim",
+      "receiving_employee_id": "USR-CONSULTANT-1",
+      "receiving_employee_name": "Min-Ji Park",
+      "handover_date": "2026-11-28",
+      "handover_time": "10:15",
+      "status": "Accepted",
+      "total_documents": 2,
+      "documents_json": [
+        {
+          "id": "DOC-1",
+          "documentName": "Synthetic Passport Copy Packet",
+          "documentType": "Identity",
+          "quantity": 1,
+          "pageCount": 2,
+          "format": "Certified Copy",
+          "conditionRemarks": "Sealed synthetic envelope",
+          "status": "Received",
+          "verifiedAt": "2026-11-28T11:00:00.000Z",
+          "verifiedById": "USR-CONSULTANT-1",
+          "verifiedByName": "Min-Ji Park",
+          "deliveryBatch": 1,
+          "verificationNotes": "Verified cleanly"
+        },
+        {
+          "id": "DOC-2",
+          "documentName": "Synthetic Apostilled Transcript",
+          "documentType": "Academic",
+          "quantity": 1,
+          "pageCount": 4,
+          "format": "Apostilled",
+          "conditionRemarks": "Embossed seal intact",
+          "status": "Received",
+          "verifiedAt": "2026-11-28T11:00:00.000Z",
+          "verifiedById": "USR-CONSULTANT-1",
+          "verifiedByName": "Min-Ji Park",
+          "deliveryBatch": 1,
+          "verificationNotes": "Verified cleanly"
+        }
+      ],
+      "follow_up_deliveries_json": [],
+      "general_remarks": "Synthetic Staging Test Handover #1 (Accepted)",
+      "package_seal_number": "SYNTH-SEAL-001",
+      "created_at": "2026-11-28T10:15:00.000Z",
+      "updated_at": "2026-11-28T11:00:00.000Z",
+      "last_acknowledged_at": "2026-11-28T11:00:00.000Z",
+      "last_acknowledged_by_id": "USR-CONSULTANT-1",
+      "last_acknowledged_by_name": "Min-Ji Park",
+      "acknowledgement_type": "Full",
+      "acknowledgement_notes": "All synthetic documents received",
+      "dispute_reason": null,
+      "counselor_sheet_sync_status": "Synced",
+      "receiver_sheet_sync_status": "Synced",
+      "master_sheet_sync_status": "Synced",
+      "last_sync_error": null,
+      "request_id": "REQ-2026-0001"
+    },
+    {
+      "id": "HND-2026-0002",
+      "version": 2,
+      "student_id": "STU-2027-002",
+      "counselor_id": "USR-CNS-02",
+      "counselor_name": "Counselor 02",
+      "receiving_employee_id": "USR-CONSULTANT-2",
+      "receiving_employee_name": "Hannah Lee",
+      "handover_date": "2026-11-29",
+      "handover_time": "14:20",
+      "status": "Disputed",
+      "total_documents": 2,
+      "documents_json": [
+        {
+          "id": "DOC-1",
+          "documentName": "Synthetic Bank Balance Certificate",
+          "documentType": "Financial",
+          "quantity": 1,
+          "pageCount": 1,
+          "format": "Original",
+          "conditionRemarks": "Synthetic bank test artifact",
+          "status": "Received",
+          "verifiedAt": "2026-11-29T15:05:00.000Z",
+          "verifiedById": "USR-CONSULTANT-2",
+          "verifiedByName": "Hannah Lee",
+          "deliveryBatch": 1,
+          "verificationNotes": "Acceptable"
+        },
+        {
+          "id": "DOC-2",
+          "documentName": "Synthetic Family Certificate Translation",
+          "documentType": "Legal",
+          "quantity": 1,
+          "pageCount": 3,
+          "format": "Notarized",
+          "conditionRemarks": "Missing notarization stamp on page 3",
+          "status": "Incorrect",
+          "verifiedAt": "2026-11-29T15:05:00.000Z",
+          "verifiedById": "USR-CONSULTANT-2",
+          "verifiedByName": "Hannah Lee",
+          "deliveryBatch": 1,
+          "verificationNotes": "Needs notary re-stamp"
+        }
+      ],
+      "follow_up_deliveries_json": [],
+      "general_remarks": "Synthetic Staging Test Handover #2 (Disputed)",
+      "package_seal_number": "SYNTH-SEAL-002",
+      "created_at": "2026-11-29T14:20:00.000Z",
+      "updated_at": "2026-11-29T15:05:00.000Z",
+      "last_acknowledged_at": "2026-11-29T15:05:00.000Z",
+      "last_acknowledged_by_id": "USR-CONSULTANT-2",
+      "last_acknowledged_by_name": "Hannah Lee",
+      "acknowledgement_type": "Dispute",
+      "acknowledgement_notes": "Returned page 3 for notarization",
+      "dispute_reason": "Missing notary seal on synthetic page 3",
+      "counselor_sheet_sync_status": "Pending",
+      "receiver_sheet_sync_status": "Failed",
+      "master_sheet_sync_status": "Pending",
+      "last_sync_error": "Synthetic transient 429 rate-limit test",
+      "request_id": "REQ-2026-0002"
+    }
+  ],
+  "handover_events": [
+    {
+      "id": "EVT-SYNTH-0001",
+      "handover_id": "HND-2026-0001",
+      "actor_id": "USR-CONSULTANT-3",
+      "actor_name": "David Kim",
+      "actor_role": "Consultant",
+      "action_type": "Created",
+      "details": "Created synthetic handover HND-2026-0001 (2 items) assigned to Min-Ji Park.",
+      "item_states_snapshot": [
+        { "id": "DOC-1", "name": "Synthetic Passport Copy Packet", "status": "Pending", "batch": 1 },
+        { "id": "DOC-2", "name": "Synthetic Apostilled Transcript", "status": "Pending", "batch": 1 }
+      ],
+      "timestamp": "2026-11-28T10:15:00.000Z"
+    },
+    {
+      "id": "EVT-SYNTH-0002",
+      "handover_id": "HND-2026-0001",
+      "actor_id": "USR-CONSULTANT-1",
+      "actor_name": "Min-Ji Park",
+      "actor_role": "Consultant",
+      "action_type": "Accepted",
+      "details": "Min-Ji Park verified and accepted all 2 synthetic documents.",
+      "item_states_snapshot": [
+        { "id": "DOC-1", "name": "Synthetic Passport Copy Packet", "status": "Received", "batch": 1 },
+        { "id": "DOC-2", "name": "Synthetic Apostilled Transcript", "status": "Received", "batch": 1 }
+      ],
+      "timestamp": "2026-11-28T11:00:00.000Z"
+    },
+    {
+      "id": "EVT-SYNTH-0003",
+      "handover_id": "HND-2026-0002",
+      "actor_id": "USR-CNS-02",
+      "actor_name": "Counselor 02",
+      "actor_role": "Consultant",
+      "action_type": "Created",
+      "details": "Created synthetic handover HND-2026-0002 (2 items) assigned to Hannah Lee.",
+      "item_states_snapshot": [
+        { "id": "DOC-1", "name": "Synthetic Bank Balance Certificate", "status": "Pending", "batch": 1 },
+        { "id": "DOC-2", "name": "Synthetic Family Certificate Translation", "status": "Pending", "batch": 1 }
+      ],
+      "timestamp": "2026-11-29T14:20:00.000Z"
+    },
+    {
+      "id": "EVT-SYNTH-0004",
+      "handover_id": "HND-2026-0002",
+      "actor_id": "USR-CONSULTANT-2",
+      "actor_name": "Hannah Lee",
+      "actor_role": "Consultant",
+      "action_type": "Disputed",
+      "details": "Hannah Lee marked HND-2026-0002 as Disputed (Missing notary seal on synthetic page 3).",
+      "item_states_snapshot": [
+        { "id": "DOC-1", "name": "Synthetic Bank Balance Certificate", "status": "Received", "batch": 1 },
+        { "id": "DOC-2", "name": "Synthetic Family Certificate Translation", "status": "Incorrect", "batch": 1 }
+      ],
+      "timestamp": "2026-11-29T15:05:00.000Z"
+    }
+  ],
+  "document_requests": [
+    {
+      "id": "REQ-2026-0001",
+      "student_id": "STU-2027-001",
+      "requested_by_id": "USR-CONSULTANT-1",
+      "requested_by_name": "Min-Ji Park",
+      "assigned_counselor_id": "USR-CONSULTANT-3",
+      "assigned_counselor_name": "David Kim",
+      "required_documents_json": [
+        { "id": "RDOC-1", "documentName": "Synthetic Passport Copy Packet", "documentType": "Identity", "format": "Certified Copy", "quantity": 1, "pageCount": 2 },
+        { "id": "RDOC-2", "documentName": "Synthetic Apostilled Transcript", "documentType": "Academic", "format": "Apostilled", "quantity": 1, "pageCount": 4 }
+      ],
+      "priority": "High",
+      "deadline": "2026-12-05",
+      "remarks": "Synthetic completed document request",
+      "status": "Completed",
+      "linked_handover_id": "HND-2026-0001",
+      "created_at": "2026-11-28T09:00:00.000Z",
+      "updated_at": "2026-11-28T11:00:00.000Z",
+      "completed_at": "2026-11-28T11:00:00.000Z"
+    },
+    {
+      "id": "REQ-2026-0002",
+      "student_id": "STU-2027-002",
+      "requested_by_id": "USR-CONSULTANT-2",
+      "requested_by_name": "Hannah Lee",
+      "assigned_counselor_id": "USR-CNS-02",
+      "assigned_counselor_name": "Counselor 02",
+      "required_documents_json": [
+        { "id": "RDOC-1", "documentName": "Synthetic Bank Balance Certificate", "documentType": "Financial", "format": "Original", "quantity": 1, "pageCount": 1 },
+        { "id": "RDOC-2", "documentName": "Synthetic Family Certificate Translation", "documentType": "Legal", "format": "Notarized", "quantity": 1, "pageCount": 3 }
+      ],
+      "priority": "Urgent",
+      "deadline": "2026-12-06",
+      "remarks": "Synthetic disputed document request",
+      "status": "Disputed",
+      "linked_handover_id": "HND-2026-0002",
+      "created_at": "2026-11-29T09:30:00.000Z",
+      "updated_at": "2026-11-29T15:05:00.000Z",
+      "completed_at": null
+    },
+    {
+      "id": "REQ-2026-0003",
+      "student_id": "STU-2027-003",
+      "requested_by_id": "USR-CONSULTANT-1",
+      "requested_by_name": "Min-Ji Park",
+      "assigned_counselor_id": "USR-CONSULTANT-3",
+      "assigned_counselor_name": "David Kim",
+      "required_documents_json": [
+        { "id": "RDOC-1", "documentName": "Synthetic Study Plan Signed", "documentType": "Academic", "format": "Original", "quantity": 1, "pageCount": 2 }
+      ],
+      "priority": "Normal",
+      "deadline": "2026-12-10",
+      "remarks": "Synthetic open request awaiting handover",
+      "status": "Open",
+      "linked_handover_id": null,
+      "created_at": "2026-11-30T08:00:00.000Z",
+      "updated_at": "2026-11-30T08:00:00.000Z",
+      "completed_at": null
+    }
+  ],
+  "sheets_sync_queue": [
+    {
+      "id": 1,
+      "handover_id": "HND-2026-0001",
+      "handover_version": 1,
+      "target_type": "master_tab",
+      "worksheet_title": "Handover_Master",
+      "employee_id": null,
+      "row_payload_json": ["HND-2026-0001", "v1", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:0 | Pend:2", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Pending Receipt", "2026-11-28T10:15:00.000Z"],
+      "status": "superseded",
+      "retry_count": 0,
+      "max_retries": 5,
+      "next_retry_at": null,
+      "locked_by": null,
+      "locked_at": null,
+      "error_message": "Superseded by v2",
+      "created_at": "2026-11-28T10:15:00.000Z",
+      "last_attempt_at": null,
+      "synced_at": null
+    },
+    {
+      "id": 2,
+      "handover_id": "HND-2026-0001",
+      "handover_version": 2,
+      "target_type": "counselor_tab",
+      "worksheet_title": "HND_USR-CONSULTANT-3",
+      "employee_id": "USR-CONSULTANT-3",
+      "row_payload_json": ["HND-2026-0001", "v2", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:2 | Pend:0", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Accepted", "2026-11-28T11:00:00.000Z"],
+      "status": "synced",
+      "retry_count": 0,
+      "max_retries": 5,
+      "next_retry_at": null,
+      "locked_by": null,
+      "locked_at": null,
+      "error_message": null,
+      "created_at": "2026-11-28T11:00:00.000Z",
+      "last_attempt_at": "2026-11-28T11:00:02.000Z",
+      "synced_at": "2026-11-28T11:00:03.000Z"
+    },
+    {
+      "id": 3,
+      "handover_id": "HND-2026-0001",
+      "handover_version": 2,
+      "target_type": "receiver_tab",
+      "worksheet_title": "HND_USR-CONSULTANT-1",
+      "employee_id": "USR-CONSULTANT-1",
+      "row_payload_json": ["HND-2026-0001", "v2", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:2 | Pend:0", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Accepted", "2026-11-28T11:00:00.000Z"],
+      "status": "synced",
+      "retry_count": 0,
+      "max_retries": 5,
+      "next_retry_at": null,
+      "locked_by": null,
+      "locked_at": null,
+      "error_message": null,
+      "created_at": "2026-11-28T11:00:00.000Z",
+      "last_attempt_at": "2026-11-28T11:00:02.000Z",
+      "synced_at": "2026-11-28T11:00:03.000Z"
+    },
+    {
+      "id": 4,
+      "handover_id": "HND-2026-0001",
+      "handover_version": 2,
+      "target_type": "master_tab",
+      "worksheet_title": "Handover_Master",
+      "employee_id": null,
+      "row_payload_json": ["HND-2026-0001", "v2", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:2 | Pend:0", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Accepted", "2026-11-28T11:00:00.000Z"],
+      "status": "synced",
+      "retry_count": 0,
+      "max_retries": 5,
+      "next_retry_at": null,
+      "locked_by": null,
+      "locked_at": null,
+      "error_message": null,
+      "created_at": "2026-11-28T11:00:00.000Z",
+      "last_attempt_at": "2026-11-28T11:00:02.000Z",
+      "synced_at": "2026-11-28T11:00:03.000Z"
+    },
+    {
+      "id": 5,
+      "handover_id": "HND-2026-0002",
+      "handover_version": 2,
+      "target_type": "counselor_tab",
+      "worksheet_title": "HND_USR-CNS-02",
+      "employee_id": "USR-CNS-02",
+      "row_payload_json": ["HND-2026-0002", "v2", "2026-11-29", "14:20", "SYNTH-STU-002", "SYNTH-PP-002", "2", "Rec:1 | Inc:1", "Synthetic Financial/Legal", "Counselor 02 (USR-CNS-02)", "Hannah Lee (USR-CONSULTANT-2)", "Disputed", "2026-11-29T15:05:00.000Z"],
+      "status": "pending",
+      "retry_count": 0,
+      "max_retries": 5,
+      "next_retry_at": "2026-11-29T15:05:05.000Z",
+      "locked_by": null,
+      "locked_at": null,
+      "error_message": null,
+      "created_at": "2026-11-29T15:05:00.000Z",
+      "last_attempt_at": null,
+      "synced_at": null
+    },
+    {
+      "id": 6,
+      "handover_id": "HND-2026-0002",
+      "handover_version": 2,
+      "target_type": "receiver_tab",
+      "worksheet_title": "HND_USR-CONSULTANT-2",
+      "employee_id": "USR-CONSULTANT-2",
+      "row_payload_json": ["HND-2026-0002", "v2", "2026-11-29", "14:20", "SYNTH-STU-002", "SYNTH-PP-002", "2", "Rec:1 | Inc:1", "Synthetic Financial/Legal", "Counselor 02 (USR-CNS-02)", "Hannah Lee (USR-CONSULTANT-2)", "Disputed", "2026-11-29T15:05:00.000Z"],
+      "status": "failed",
+      "retry_count": 5,
+      "max_retries": 5,
+      "next_retry_at": null,
+      "locked_by": null,
+      "locked_at": null,
+      "error_message": "Synthetic transient 429 rate-limit test",
+      "created_at": "2026-11-29T15:05:00.000Z",
+      "last_attempt_at": "2026-11-29T15:20:00.000Z",
+      "synced_at": null
+    }
+  ],
+  "google_sheet_tab_rows": [
+    {
+      "spreadsheet_id": "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+      "worksheet_title": "HND_USR-CONSULTANT-3",
+      "handover_id": "HND-2026-0001",
+      "handover_version": 2,
+      "row_number": 4,
+      "row_payload_json": ["HND-2026-0001", "v2", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:2 | Pend:0", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Accepted", "2026-11-28T11:00:00.000Z"],
+      "synced_at": "2026-11-28T11:00:03.000Z"
+    },
+    {
+      "spreadsheet_id": "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+      "worksheet_title": "HND_USR-CONSULTANT-1",
+      "handover_id": "HND-2026-0001",
+      "handover_version": 2,
+      "row_number": 4,
+      "row_payload_json": ["HND-2026-0001", "v2", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:2 | Pend:0", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Accepted", "2026-11-28T11:00:00.000Z"],
+      "synced_at": "2026-11-28T11:00:03.000Z"
+    },
+    {
+      "spreadsheet_id": "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+      "worksheet_title": "Handover_Master",
+      "handover_id": "HND-2026-0001",
+      "handover_version": 2,
+      "row_number": 4,
+      "row_payload_json": ["HND-2026-0001", "v2", "2026-11-28", "10:15", "SYNTH-STU-001", "SYNTH-PP-001", "2", "Rec:2 | Pend:0", "Synthetic Packet", "David Kim (USR-CONSULTANT-3)", "Min-Ji Park (USR-CONSULTANT-1)", "Accepted", "2026-11-28T11:00:00.000Z"],
+      "synced_at": "2026-11-28T11:00:03.000Z"
+    }
+  ]
+}
