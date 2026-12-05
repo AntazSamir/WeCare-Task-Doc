@@ -464,7 +464,7 @@ DROP POLICY IF EXISTS handovers_insert_auth ON public.document_handovers;
 CREATE POLICY handovers_insert_auth ON public.document_handovers
   FOR INSERT TO authenticated
   WITH CHECK (
-    (public.is_admission_manager() OR public.current_pms_team() = 'Counseling Team')
+    public.current_pms_team() = 'Counseling Team'
     AND counselor_id = public.current_pms_user_id()
     AND receiving_employee_id <> counselor_id
   );

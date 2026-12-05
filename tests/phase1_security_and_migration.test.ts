@@ -28,6 +28,9 @@ import {
   decryptFileGCM,
   encryptBufferGCM,
   encryptFileGCM,
+  loadPassphrase,
+  MAX_IN_MEMORY_BACKUP_BYTES,
+  resolveDefaultKeyFile,
   verifyEncryptedFileGCM,
 } from '../scripts/backup_crypto';
 import {
@@ -233,6 +236,13 @@ test('Phase 1 Static Audit: 004_rls_policies.sql enables/FORCES RLS on all 24 ta
   }
 
   assert.match(sql004, /CREATE POLICY handovers_insert_auth[\s\S]*?Counseling Team/);
+  const insertPolicyMatch = sql004.match(/CREATE POLICY handovers_insert_auth[\s\S]*?;/);
+  assert.ok(insertPolicyMatch, 'Missing handovers_insert_auth policy block');
+  assert.doesNotMatch(
+    insertPolicyMatch[0],
+    /is_admission_manager/i,
+    'handovers_insert_auth in 004_rls_policies.sql must require Counseling Team and match 003_triggers_and_functions.sql'
+  );
   assert.match(sql004, /CREATE POLICY doc_requests_insert_auth[\s\S]*?Admission Team/);
   assert.match(sql004, /CREATE POLICY users_admin_insert[\s\S]*?is_admission_manager\(\)/);
   assert.match(sql004, /CREATE POLICY oauth_creds_worker_all ON public\.google_oauth_credentials[\s\S]*?TO wecare_outbox_worker/);
@@ -271,6 +281,8 @@ test('Phase 1 Authenticated Encryption (AES-256-GCM): roundtrip, tamper rejectio
   assert.throws(() => decryptBufferGCM(tamperedHeader, passphrase));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wecare_gcm_test_'));
+  const origKeyEnv = process.env.WECARE_BACKUP_KEY;
+  const origKeyFileEnv = process.env.WECARE_BACKUP_KEY_FILE;
   try {
     const rawFile = path.join(tmpDir, 'sample.sqlite');
     const encFile = path.join(tmpDir, 'sample.sqlite.enc');
@@ -282,7 +294,60 @@ test('Phase 1 Authenticated Encryption (AES-256-GCM): roundtrip, tamper rejectio
     assert.equal(verifyInfo.valid, true);
     assert.equal(verifyInfo.sha256Hex, encInfo.sha256Hex);
     assert.equal(decInfo.sha256Hex, encInfo.sha256Hex);
+
+    // P1-FIX-02 Positive & Negative Key-Path Resolution Tests
+    assert.ok(MAX_IN_MEMORY_BACKUP_BYTES === 256 * 1024 * 1024);
+    const keyFileA = path.join(tmpDir, '.key-a');
+    const keyFileB = path.join(tmpDir, '.key-b');
+    fs.writeFileSync(keyFileA, 'key-file-a-passphrase-123456\n', { mode: 0o600 });
+    fs.writeFileSync(keyFileB, 'key-file-b-passphrase-123456\n', { mode: 0o600 });
+
+    delete process.env.WECARE_BACKUP_KEY;
+    process.env.WECARE_BACKUP_KEY_FILE = keyFileA;
+    assert.equal(resolveDefaultKeyFile(), keyFileA);
+    assert.equal(loadPassphrase(), 'key-file-a-passphrase-123456');
+
+    process.env.WECARE_BACKUP_KEY = 'env-passphrase-override-123456';
+    assert.equal(loadPassphrase(), 'env-passphrase-override-123456');
+    // Explicit --key-file argument overrides env default cleanly
+    assert.equal(loadPassphrase(keyFileB), 'key-file-b-passphrase-123456');
+
+    // Negative: non-existent or directory --key-file fails cleanly
+    assert.throws(() => loadPassphrase(path.join(tmpDir, 'missing.key')), /does not exist/i);
+    assert.throws(() => loadPassphrase(tmpDir), /not a regular file/i);
+    delete process.env.WECARE_BACKUP_KEY;
+    process.env.WECARE_BACKUP_KEY_FILE = path.join(tmpDir, 'nonexistent-default.key');
+    assert.throws(() => loadPassphrase(), /Missing passphrase/i);
+
+    // P1-FIX-02 Positive & Negative Memory-Safety Size Limit Tests
+    assert.throws(
+      () => encryptBufferGCM(payload, passphrase, 16),
+      /exceeds in-memory safety limit/i
+    );
+    assert.throws(
+      () => encryptFileGCM(rawFile, encFile, passphrase, 16),
+      /exceeds in-memory safety limit/i
+    );
+    assert.throws(
+      () => verifyEncryptedFileGCM(encFile, passphrase, 16),
+      /exceeds in-memory safety limit/i
+    );
+    assert.throws(
+      () => decryptFileGCM(encFile, decFile, passphrase, 16),
+      /exceeds in-memory safety limit/i
+    );
+    assert.throws(
+      () => decryptBufferGCM(encrypted, passphrase, 16),
+      /exceeds in-memory safety limit/i
+    );
+    // Exact limit boundary succeeds cleanly
+    const boundaryInfo = verifyEncryptedFileGCM(encFile, passphrase, payload.length);
+    assert.equal(boundaryInfo.valid, true);
   } finally {
+    if (origKeyEnv === undefined) delete process.env.WECARE_BACKUP_KEY;
+    else process.env.WECARE_BACKUP_KEY = origKeyEnv;
+    if (origKeyFileEnv === undefined) delete process.env.WECARE_BACKUP_KEY_FILE;
+    else process.env.WECARE_BACKUP_KEY_FILE = origKeyFileEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -503,6 +568,241 @@ test(
       assert.throws(() => runPsqlSql(workerUrl, "UPDATE public.document_handovers SET status = 'Accepted' WHERE id = 'HND-2026-0002';"), /permission denied/i);
       runPsqlSql(workerUrl, "UPDATE public.document_handovers SET last_sync_error = NULL WHERE id = 'HND-2026-0002';");
 
+      // P1-FIX-01 & P1-FIX-01b (Option A): Negative & Positive Handover Authorization Matrix
+      // Negative 1: Admission_Manager in Admission Team (USR-ADMIN) CANNOT initiate a handover as counselor
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
+            INSERT INTO public.document_handovers (
+              id, version, student_id, counselor_id, counselor_name,
+              receiving_employee_id, receiving_employee_name, handover_date, handover_time,
+              total_documents, documents_json
+            ) VALUES (
+              'HND-NEG-ADM', 1, 'STU-2027-001', 'USR-ADMIN', 'Samiul Alam',
+              'USR-CONSULTANT-1', 'Min-Ji Park', '2026-12-02', '09:00',
+              1, '[{"id":"d1","documentName":"Passport","status":"Pending","deliveryBatch":1}]'::jsonb
+            );
+            COMMIT;
+            `
+          ),
+        /row-level security policy|Counseling Team/i
+      );
+
+      // Negative 2: Option A (P1-FIX-01b) - Other Counseling Team peer (USR-CONSULTANT-3) CANNOT submit follow-up on HND-2026-0002 (USR-CNS-02)
+      const peerFollowUpOut = runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '44444444-4444-4444-8444-444444444444', TRUE);
+        WITH upd AS (
+          UPDATE public.document_handovers
+          SET version = 3, status = 'Follow-up Delivered'
+          WHERE id = 'HND-2026-0002'
+          RETURNING id
+        )
+        SELECT 'UPDATED_COUNT=' || COUNT(*) FROM upd;
+        COMMIT;
+        `
+      );
+      assert.match(peerFollowUpOut, /UPDATED_COUNT=0/);
+
+      // Negative 3: Option A (P1-FIX-01b) - Other Counseling Team peer (USR-CONSULTANT-3) CANNOT update REQ-2026-0002 to In Verification
+      const peerReqOut = runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '44444444-4444-4444-8444-444444444444', TRUE);
+        WITH upd AS (
+          UPDATE public.document_requests
+          SET status = 'In Verification', updated_at = '2026-12-02T00:30:00.000Z'
+          WHERE id = 'REQ-2026-0002'
+          RETURNING id
+        )
+        SELECT 'UPDATED_COUNT=' || COUNT(*) FROM upd;
+        COMMIT;
+        `
+      );
+      assert.match(peerReqOut, /UPDATED_COUNT=0/);
+
+      // Negative 4: Admission_Manager (USR-ADMIN) CANNOT submit follow-up delivery on another counselor's handover (HND-2026-0002)
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
+            UPDATE public.document_handovers
+            SET version = 3,
+                status = 'Follow-up Delivered',
+                counselor_sheet_sync_status = 'Pending',
+                receiver_sheet_sync_status = 'Pending',
+                master_sheet_sync_status = 'Pending'
+            WHERE id = 'HND-2026-0002';
+            COMMIT;
+            `
+          ),
+        /Invalid handover verification status transition/i
+      );
+
+      // Negative 5: Admission_Manager (USR-ADMIN) CANNOT transition REQ-2026-0002 via counselor follow-up (In Verification)
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
+            UPDATE public.document_requests
+            SET status = 'In Verification', updated_at = '2026-12-02T00:45:00.000Z'
+            WHERE id = 'REQ-2026-0002';
+            COMMIT;
+            `
+          ),
+        /Follow-up Delivered|Follow-up|not match|Invalid|Only Admission receiver|verify request completion/i
+      );
+
+      // Positive + Negative 6: Dual-hatted Admission_Manager in Counseling Team (USR-ADM-CNS) initiates handover,
+      // cannot self-acknowledge, and CAN submit follow-up after receiver disputes (verifying P1-FIX-01 resolves deadlock!)
+      runPsqlSql(
+        postgresUrl,
+        `
+        INSERT INTO public.users (id, auth_user_id, name, email, role, title, avatar, team, is_active, created_at, updated_at)
+        VALUES ('USR-ADM-CNS', '66666666-6666-4666-8666-666666666666'::uuid, 'Lead Counselor Admin', 'lead.cns.admin@wecare.test', 'Admission_Manager', 'Counseling Lead', 'a', 'Counseling Team', TRUE, '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+        `
+      );
+
+      // Dual-hatted Admission_Manager in Counseling Team CAN initiate handover
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '66666666-6666-4666-8666-666666666666', TRUE);
+        INSERT INTO public.document_handovers (
+          id, version, student_id, counselor_id, counselor_name,
+          receiving_employee_id, receiving_employee_name, handover_date, handover_time,
+          status, total_documents, documents_json, follow_up_deliveries_json,
+          counselor_sheet_sync_status, receiver_sheet_sync_status, master_sheet_sync_status,
+          created_at, updated_at
+        ) VALUES (
+          public.next_handover_id(2026), 1, 'STU-2027-001', 'USR-ADM-CNS', 'Lead Counselor Admin',
+          'USR-CONSULTANT-1', 'Min-Ji Park', '2026-12-02', '09:30',
+          'Pending Receipt', 1,
+          '[{"id":"DOC-ADM-1","documentName":"Signed Agreement","status":"Pending","deliveryBatch":1}]'::jsonb,
+          '[]'::jsonb,
+          'Pending', 'Pending', 'Pending',
+          '2026-12-02T00:30:00.000Z', '2026-12-02T00:30:00.000Z'
+        );
+        COMMIT;
+        `
+      );
+
+      // Negative: Dual-hatted Admission_Manager CANNOT self-acknowledge own handover
+      assert.throws(
+        () =>
+          runPsqlSql(
+            appUserUrl,
+            `
+            BEGIN;
+            SET LOCAL ROLE authenticated;
+            SELECT set_config('request.jwt.claim.sub', '66666666-6666-4666-8666-666666666666', TRUE);
+            UPDATE public.document_handovers
+            SET version = 2,
+                status = 'Accepted',
+                last_acknowledged_by_id = 'USR-ADM-CNS',
+                last_acknowledged_at = '2026-12-02T00:35:00.000Z',
+                counselor_sheet_sync_status = 'Pending',
+                receiver_sheet_sync_status = 'Pending',
+                master_sheet_sync_status = 'Pending',
+                documents_json = '[{"id":"DOC-ADM-1","documentName":"Signed Agreement","status":"Received","deliveryBatch":1}]'::jsonb
+            WHERE counselor_id = 'USR-ADM-CNS';
+            COMMIT;
+            `
+          ),
+        /Counselor can only transition|cannot acknowledge or verify/i
+      );
+
+      // Receiver disputes -> Dual-hatted Admission_Manager submits follow-up -> Admission_Manager overseer (USR-ADMIN) verifies & accepts
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', TRUE);
+        UPDATE public.document_handovers
+        SET version = 2,
+            status = 'Disputed',
+            updated_at = '2026-12-02T00:40:00.000Z',
+            last_acknowledged_by_id = 'USR-CONSULTANT-1',
+            last_acknowledged_by_name = 'Min-Ji Park',
+            last_acknowledged_at = '2026-12-02T00:40:00.000Z',
+            acknowledgement_type = 'Dispute',
+            dispute_reason = 'Missing signature page',
+            counselor_sheet_sync_status = 'Pending',
+            receiver_sheet_sync_status = 'Pending',
+            master_sheet_sync_status = 'Pending',
+            documents_json = '[{"id":"DOC-ADM-1","documentName":"Signed Agreement","status":"Incorrect","deliveryBatch":1}]'::jsonb
+        WHERE counselor_id = 'USR-ADM-CNS';
+        COMMIT;
+        `
+      );
+
+      // Positive (P1-FIX-01 deadlock resolved): USR-ADM-CNS submits follow-up batch on own handover!
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '66666666-6666-4666-8666-666666666666', TRUE);
+        UPDATE public.document_handovers
+        SET version = 3,
+            status = 'Follow-up Delivered',
+            updated_at = '2026-12-02T00:50:00.000Z',
+            counselor_sheet_sync_status = 'Pending',
+            receiver_sheet_sync_status = 'Pending',
+            master_sheet_sync_status = 'Pending',
+            documents_json = '[{"id":"DOC-ADM-1","documentName":"Signed Agreement","status":"Pending","deliveryBatch":2}]'::jsonb,
+            follow_up_deliveries_json = '[{"batchNumber":2,"deliveredById":"USR-ADM-CNS","status":"Pending Verification","documentsDelivered":["DOC-ADM-1"],"deliveredAt":"2026-12-02T00:50:00.000Z"}]'::jsonb
+        WHERE counselor_id = 'USR-ADM-CNS';
+        COMMIT;
+        `
+      );
+
+      // Positive (P1-FIX-01 overseer): Admission_Manager in Admission Team (USR-ADMIN) CAN verify another counselor's handover
+      runPsqlSql(
+        appUserUrl,
+        `
+        BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
+        UPDATE public.document_handovers
+        SET version = 4,
+            status = 'Accepted',
+            updated_at = '2026-12-02T00:55:00.000Z',
+            last_acknowledged_by_id = 'USR-ADMIN',
+            last_acknowledged_by_name = 'Samiul Alam',
+            last_acknowledged_at = '2026-12-02T00:55:00.000Z',
+            acknowledgement_type = 'Full',
+            counselor_sheet_sync_status = 'Pending',
+            receiver_sheet_sync_status = 'Pending',
+            master_sheet_sync_status = 'Pending',
+            documents_json = '[{"id":"DOC-ADM-1","documentName":"Signed Agreement","status":"Received","deliveryBatch":2}]'::jsonb,
+            follow_up_deliveries_json = '[{"batchNumber":2,"deliveredById":"USR-ADM-CNS","status":"Verified","documentsDelivered":["DOC-ADM-1"],"deliveredAt":"2026-12-02T00:50:00.000Z"}]'::jsonb
+        WHERE counselor_id = 'USR-ADM-CNS';
+        COMMIT;
+        `
+      );
+
       // Legitimate Counselor Follow-up (USR-CNS-02) -> Admission Receiver Acceptance (USR-CONSULTANT-2) -> Request Completed
       runPsqlSql(
         appUserUrl,
@@ -666,7 +966,8 @@ test(
 
       assert.equal(rb.integrity, 'ok');
       assert.equal(rb.fkViolationCount, 0);
-      assert.equal(rb.rowCounts.users, 21);
+      assert.equal(rb.rowCounts.users, 22);
+      assert.equal(rb.rowCounts.document_handovers, 3);
       assert.equal(rb.rowCounts.tasks, 16);
 
       const rbDb = new Database(liveRollbackSqlite);

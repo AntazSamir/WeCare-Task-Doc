@@ -6,10 +6,11 @@
 ---
 
 ## Gate 0: Pre-Execution Approvals & Clean Baseline (`STOP GATE`)
-- [ ] User reviewed `/docs/PHASE1_FINAL_AUDIT.md` and approved **`P1-FIX-01`** (Admin-as-Counselor handover deadlock fix in `003_triggers_and_functions.sql`) and **`P1-FIX-02`** (`backup_crypto.ts` key path + memory guard).
-- [ ] User decided **Counseling Team peer follow-up delegation** (`P1-FIX-01b`: keep strict original `counselor_id` only in PG, OR match `handoverService.ts:1277` allowing Counseling Team peers).
-- [ ] User explicitly approved Phase 2 Staging execution.
-- [ ] Production SQLite file `/app/applet/data/consultancy_pms.sqlite` SHA-256 verified untouched and isolated encrypted snapshot created in `/root/.wecare-pms-backups/`.
+- [x] **`P1-FIX-01`** (Admin handover authorization & deadlock elimination across `003_triggers_and_functions.sql` & `004_rls_policies.sql`) implemented and locally verified against PG 15.
+- [x] **`P1-FIX-01b` (Option A)** (strictly original assigned counselor follow-up deliveries only across `003` & `004`) implemented and locally verified against PG 15.
+- [x] **`P1-FIX-02`** (`scripts/backup_crypto.ts` portable key-path resolution, 256 MB memory guard, and buffer zeroization) implemented and unit tested.
+- [ ] User explicitly approved Phase 2 Staging execution after reviewing revised ZIP.
+- [ ] Production SQLite file `/app/applet/data/consultancy_pms.sqlite` SHA-256 verified untouched and isolated encrypted snapshot created in protected backup directory.
 
 ---
 
@@ -40,7 +41,7 @@
 ## Gate 4: 4-Role Isolation, Handover Triggers & Non-Bypassable Freeze
 - [ ] `anon` blocked from all 24 tables (`0` rows / `permission denied`).
 - [ ] `Admission Team` consultant blocked from reading/updating unowned students and unowned restricted handovers/notifications.
-- [ ] `Counseling Team` consultant can initiate handovers & follow-ups per approved rules, cannot self-acknowledge/self-verify, cannot alter `counselor_id` / `receiving_employee_id` / `student_id`.
+- [ ] `Counseling Team` consultant can initiate handovers; only the original assigned counselor can submit follow-up deliveries (`P1-FIX-01b` Option A); `Admission_Manager` in `Admission Team` cannot initiate handovers (`P1-FIX-01`) or hijack follow-ups; no actor can self-acknowledge or alter `counselor_id` / `receiving_employee_id` / `student_id`.
 - [ ] `wecare_outbox_worker` cannot read `student_applications`, `users.email`, `documents_json`, or `google_oauth_credentials`, and succeeds on `sheets_sync_queue` + `document_handovers` sync columns.
 - [ ] `system_maintenance_state.is_read_only = TRUE` blocks `wecare_app_user`, PostgREST `authenticated`, `wecare_outbox_worker`, `TRUNCATE`, and sequence RPCs (`next_task_id`, `next_handover_id`, `next_request_id`), and rejects custom GUC bypass attempts.
 

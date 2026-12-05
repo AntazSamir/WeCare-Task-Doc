@@ -270,11 +270,57 @@ BEGIN
     RAISE EXCEPTION 'AUTH FAILURE: Receiver marked HND-2026-0002 Accepted while items were not all Received';
   END IF;
 
-  -- D. Admission_Manager (USR-ADMIN) visibility + finalized handover immutability
+  -- C2b. Option A (P1-FIX-01b): Another Counseling Team member (USR-CONSULTANT-3) CANNOT submit follow-up on HND-2026-0002 (belongs to USR-CNS-02)
+  PERFORM set_config('request.jwt.claim.sub', '44444444-4444-4444-8444-444444444444', TRUE);
+  UPDATE public.document_handovers
+  SET version = 3, status = 'Follow-up Delivered'
+  WHERE id = 'HND-2026-0002';
+  GET DIAGNOSTICS v_cnt = ROW_COUNT;
+  IF v_cnt <> 0 THEN
+    RAISE EXCEPTION 'AUTH FAILURE (P1-FIX-01b): Non-assigned counselor updated % row(s) on HND-2026-0002', v_cnt;
+  END IF;
+
+  -- D. Admission_Manager (USR-ADMIN, Admission Team) visibility, handover restrictions & finalized immutability
   PERFORM set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', TRUE);
   SELECT COUNT(*) INTO v_cnt FROM public.student_applications;
   IF v_cnt < 3 THEN
     RAISE EXCEPTION 'RLS FAILURE: Admission_Manager saw fewer students (%) than expected', v_cnt;
+  END IF;
+
+  -- P1-FIX-01: Admission_Manager in Admission Team CANNOT initiate a handover as counselor
+  v_blocked := FALSE;
+  BEGIN
+    INSERT INTO public.document_handovers (
+      id, version, student_id, counselor_id, counselor_name,
+      receiving_employee_id, receiving_employee_name, handover_date, handover_time,
+      total_documents, documents_json
+    ) VALUES (
+      'HND-ILLEGAL-ADM', 1, 'STU-2027-001', 'USR-ADMIN', 'Samiul Alam',
+      'USR-CONSULTANT-1', 'Min-Ji Park', '2026-12-01', '12:00',
+      1, '[{"id":"x1","documentName":"Passport","status":"Pending","deliveryBatch":1}]'::jsonb
+    );
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN
+    RAISE EXCEPTION 'AUTH FAILURE (P1-FIX-01): Admission_Manager in Admission Team was allowed to initiate handover';
+  END IF;
+
+  -- P1-FIX-01 / P1-FIX-01b: Admission_Manager CANNOT submit counselor follow-up on another counselor's handover
+  v_blocked := FALSE;
+  BEGIN
+    UPDATE public.document_handovers
+    SET version = 3,
+        status = 'Follow-up Delivered',
+        counselor_sheet_sync_status = 'Pending',
+        receiver_sheet_sync_status = 'Pending',
+        master_sheet_sync_status = 'Pending'
+    WHERE id = 'HND-2026-0002';
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN
+    RAISE EXCEPTION 'AUTH FAILURE (P1-FIX-01b): Admission_Manager submitted follow-up on another counselor handover';
   END IF;
 
   -- Accepted HND-2026-0001 payload is finalized and locked even against Admission_Manager

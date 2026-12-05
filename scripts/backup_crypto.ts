@@ -17,6 +17,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -28,7 +29,37 @@ const SIZE_LEN = 8;
 const SHA_LEN = 32;
 const HEADER_LEN = BACKUP_MAGIC.length + SALT_LEN + IV_LEN + TAG_LEN + SIZE_LEN + SHA_LEN; // 90 bytes
 
+// 256 MB hard upper bound for buffered crypto in 512 MB free-tier containers
+export const MAX_IN_MEMORY_BACKUP_BYTES = 256 * 1024 * 1024;
+
 const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+
+export function resolveDefaultKeyFile(): string {
+  if (process.env.WECARE_BACKUP_KEY_FILE?.trim()) {
+    return process.env.WECARE_BACKUP_KEY_FILE.trim();
+  }
+  const homeDir = os.homedir() || process.env.HOME || '/tmp';
+  return path.join(homeDir, '.wecare-pms-backups', '.backup.key');
+}
+
+function assertSafeBufferSize(byteLength: number, maxBytes: number, context: string) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error(`Invalid maxBytes limit (${maxBytes}) for ${context}.`);
+  }
+  if (byteLength > maxBytes) {
+    throw new Error(
+      `Backup payload exceeds in-memory safety limit for ${context} (${byteLength} bytes > ${maxBytes} bytes).`
+    );
+  }
+}
+
+function assertInputFileWithinLimit(inputPath: string, maxBytes: number, context: string) {
+  const st = fs.statSync(inputPath);
+  if (!st.isFile()) {
+    throw new Error(`Expected regular file at "${inputPath}" for ${context}.`);
+  }
+  assertSafeBufferSize(st.size, maxBytes, context);
+}
 
 function deriveKey(passphrase: string, salt: Buffer): Buffer {
   if (!passphrase || passphrase.length < 16) {
@@ -41,32 +72,42 @@ function buildAad(plaintextLen: number, sha256Digest: Buffer): Buffer {
   return Buffer.from(`WCBK02|${plaintextLen}|${sha256Digest.toString('hex')}`, 'ascii');
 }
 
-export function encryptBufferGCM(plaintext: Buffer, passphrase: string): Buffer {
+export function encryptBufferGCM(
+  plaintext: Buffer,
+  passphrase: string,
+  maxBytes: number = MAX_IN_MEMORY_BACKUP_BYTES
+): Buffer {
+  assertSafeBufferSize(plaintext.length, maxBytes, 'encryptBufferGCM');
   const salt = crypto.randomBytes(SALT_LEN);
   const iv = crypto.randomBytes(IV_LEN);
   const key = deriveKey(passphrase, salt);
-  const sha256Digest = crypto.createHash('sha256').update(plaintext).digest();
-  const sizeBuf = Buffer.alloc(SIZE_LEN);
-  sizeBuf.writeBigUInt64BE(BigInt(plaintext.length), 0);
+  try {
+    const sha256Digest = crypto.createHash('sha256').update(plaintext).digest();
+    const sizeBuf = Buffer.alloc(SIZE_LEN);
+    sizeBuf.writeBigUInt64BE(BigInt(plaintext.length), 0);
 
-  const aad = buildAad(plaintext.length, sha256Digest);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(aad);
+    const aad = buildAad(plaintext.length, sha256Digest);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(aad);
 
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  key.fill(0);
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const authTag = cipher.getAuthTag();
 
-  return Buffer.concat([BACKUP_MAGIC, salt, iv, authTag, sizeBuf, sha256Digest, encrypted]);
+    return Buffer.concat([BACKUP_MAGIC, salt, iv, authTag, sizeBuf, sha256Digest, encrypted]);
+  } finally {
+    key.fill(0);
+  }
 }
 
 export function decryptBufferGCM(
   envelope: Buffer,
-  passphrase: string
+  passphrase: string,
+  maxBytes: number = MAX_IN_MEMORY_BACKUP_BYTES
 ): { plaintext: Buffer; sha256Hex: string; sizeBytes: number } {
   if (envelope.length < HEADER_LEN) {
     throw new Error(`Invalid encrypted backup: too short (${envelope.length} < ${HEADER_LEN} bytes).`);
   }
+  assertSafeBufferSize(envelope.length - HEADER_LEN, maxBytes, 'decryptBufferGCM(envelope)');
 
   let offset = 0;
   const magic = envelope.subarray(offset, offset + BACKUP_MAGIC.length);
@@ -91,14 +132,16 @@ export function decryptBufferGCM(
   if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
     throw new Error('Corrupt encrypted backup size metadata.');
   }
+  assertSafeBufferSize(expectedSize, maxBytes, 'decryptBufferGCM(plaintext)');
 
   const key = deriveKey(passphrase, salt);
+  let plaintext: Buffer | null = null;
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(authTag);
     decipher.setAAD(buildAad(expectedSize, expectedSha));
 
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     if (plaintext.length !== expectedSize) {
       throw new Error(`Decrypted byte size mismatch: got ${plaintext.length}, expected ${expectedSize}.`);
     }
@@ -108,49 +151,99 @@ export function decryptBufferGCM(
       throw new Error('Decrypted SHA-256 integrity digest mismatch.');
     }
 
+    const out = plaintext;
+    plaintext = null; // Ownership transferred to caller
     return {
-      plaintext,
+      plaintext: out,
       sha256Hex: actualSha.toString('hex'),
-      sizeBytes: plaintext.length,
+      sizeBytes: out.length,
     };
   } finally {
     key.fill(0);
+    if (plaintext) {
+      plaintext.fill(0);
+    }
   }
 }
 
-export function encryptFileGCM(inputPath: string, outputPath: string, passphrase: string) {
+export function encryptFileGCM(
+  inputPath: string,
+  outputPath: string,
+  passphrase: string,
+  maxBytes: number = MAX_IN_MEMORY_BACKUP_BYTES
+) {
+  assertInputFileWithinLimit(inputPath, maxBytes, 'encryptFileGCM');
   const plaintext = fs.readFileSync(inputPath);
-  const sha256Hex = crypto.createHash('sha256').update(plaintext).digest('hex');
-  const envelope = encryptBufferGCM(plaintext, passphrase);
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(outputPath, envelope, { mode: 0o600 });
-  return { plaintextBytes: plaintext.length, encryptedBytes: envelope.length, sha256Hex };
+  let envelope: Buffer | null = null;
+  try {
+    const sha256Hex = crypto.createHash('sha256').update(plaintext).digest('hex');
+    envelope = encryptBufferGCM(plaintext, passphrase, maxBytes);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(outputPath, envelope, { mode: 0o600 });
+    return { plaintextBytes: plaintext.length, encryptedBytes: envelope.length, sha256Hex };
+  } finally {
+    plaintext.fill(0);
+    if (envelope) envelope.fill(0);
+  }
 }
 
-export function decryptFileGCM(inputPath: string, outputPath: string, passphrase: string) {
+export function decryptFileGCM(
+  inputPath: string,
+  outputPath: string,
+  passphrase: string,
+  maxBytes: number = MAX_IN_MEMORY_BACKUP_BYTES
+) {
+  assertInputFileWithinLimit(inputPath, maxBytes + HEADER_LEN, 'decryptFileGCM');
   const envelope = fs.readFileSync(inputPath);
-  const res = decryptBufferGCM(envelope, passphrase);
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(outputPath, res.plaintext, { mode: 0o600 });
-  return { sizeBytes: res.sizeBytes, sha256Hex: res.sha256Hex };
+  let plaintext: Buffer | null = null;
+  try {
+    const res = decryptBufferGCM(envelope, passphrase, maxBytes);
+    plaintext = res.plaintext;
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(outputPath, plaintext, { mode: 0o600 });
+    return { sizeBytes: res.sizeBytes, sha256Hex: res.sha256Hex };
+  } finally {
+    envelope.fill(0);
+    if (plaintext) plaintext.fill(0);
+  }
 }
 
-export function verifyEncryptedFileGCM(inputPath: string, passphrase: string) {
+export function verifyEncryptedFileGCM(
+  inputPath: string,
+  passphrase: string,
+  maxBytes: number = MAX_IN_MEMORY_BACKUP_BYTES
+) {
+  assertInputFileWithinLimit(inputPath, maxBytes + HEADER_LEN, 'verifyEncryptedFileGCM');
   const envelope = fs.readFileSync(inputPath);
-  const res = decryptBufferGCM(envelope, passphrase);
-  res.plaintext.fill(0);
-  return { valid: true, sizeBytes: res.sizeBytes, sha256Hex: res.sha256Hex };
+  let plaintext: Buffer | null = null;
+  try {
+    const res = decryptBufferGCM(envelope, passphrase, maxBytes);
+    plaintext = res.plaintext;
+    return { valid: true, sizeBytes: res.sizeBytes, sha256Hex: res.sha256Hex };
+  } finally {
+    envelope.fill(0);
+    if (plaintext) plaintext.fill(0);
+  }
 }
 
-function loadPassphrase(keyFileArg?: string): string {
+export function loadPassphrase(keyFileArg?: string): string {
+  if (keyFileArg) {
+    const st = fs.existsSync(keyFileArg) ? fs.statSync(keyFileArg) : null;
+    if (!st || !st.isFile()) {
+      throw new Error(`Provided --key-file "${keyFileArg}" does not exist or is not a regular file.`);
+    }
+    return fs.readFileSync(keyFileArg, 'utf8').trim();
+  }
   if (process.env.WECARE_BACKUP_KEY) {
     return process.env.WECARE_BACKUP_KEY.trim();
   }
-  const candidate = keyFileArg || '/root/.wecare-pms-backups/.backup.key';
-  if (fs.existsSync(candidate)) {
+  const candidate = resolveDefaultKeyFile();
+  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
     return fs.readFileSync(candidate, 'utf8').trim();
   }
-  throw new Error('Missing passphrase: set WECARE_BACKUP_KEY or provide --key-file <path>.');
+  throw new Error(
+    `Missing passphrase: pass --key-file <path>, set WECARE_BACKUP_KEY, set WECARE_BACKUP_KEY_FILE, or create "${candidate}".`
+  );
 }
 
 function parseArgs(argv: string[]) {
@@ -188,18 +281,24 @@ if (invokedDirectly) {
       const info = verifyEncryptedFileGCM(opts.in, key);
       console.log(JSON.stringify({ ok: true, mode: 'verify-gcm', ...info }));
     } else if (cmd === 'upgrade-cbc' && opts.in && opts.out) {
+      assertInputFileWithinLimit(opts.in, MAX_IN_MEMORY_BACKUP_BYTES, 'upgrade-cbc');
       // Decrypt legacy Phase 0 OpenSSL AES-256-CBC into memory via stdout & re-encrypt as GCM
       const plaintext = execFileSync(
         'openssl',
         ['enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '600000', '-pass', 'env:WECARE_OPENSSL_PASS', '-in', opts.in],
-        { env: { ...process.env, WECARE_OPENSSL_PASS: key }, maxBuffer: 256 * 1024 * 1024 }
+        { env: { ...process.env, WECARE_OPENSSL_PASS: key }, maxBuffer: MAX_IN_MEMORY_BACKUP_BYTES }
       );
-      const envelope = encryptBufferGCM(plaintext, key);
-      const sha256Hex = crypto.createHash('sha256').update(plaintext).digest('hex');
-      plaintext.fill(0);
-      fs.mkdirSync(path.dirname(opts.out), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(opts.out, envelope, { mode: 0o600 });
-      console.log(JSON.stringify({ ok: true, mode: 'upgrade-cbc-to-gcm', encryptedBytes: envelope.length, sha256Hex }));
+      let envelope: Buffer | null = null;
+      try {
+        const sha256Hex = crypto.createHash('sha256').update(plaintext).digest('hex');
+        envelope = encryptBufferGCM(plaintext, key);
+        fs.mkdirSync(path.dirname(opts.out), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(opts.out, envelope, { mode: 0o600 });
+        console.log(JSON.stringify({ ok: true, mode: 'upgrade-cbc-to-gcm', encryptedBytes: envelope.length, sha256Hex }));
+      } finally {
+        plaintext.fill(0);
+        if (envelope) envelope.fill(0);
+      }
     } else {
       console.error('Usage: backup_crypto.ts <encrypt|decrypt|verify|upgrade-cbc> --in <file> [--out <file>] [--key-file <file>]');
       process.exit(2);

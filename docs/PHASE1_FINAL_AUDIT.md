@@ -1,8 +1,8 @@
 # WeCare PMS — Phase 1 Final Audit & Pre-Staging Readiness Report
 
-**Audit Date:** 2026-12-02  
+**Audit Date:** 2026-12-03 (Updated post-Phase 1 remediation)  
 **Target Budget:** **$0/month** (Cloudflare Pages Free + Render Free + Supabase Free)  
-**Production Runtime Status:** Active on SQLite (`data/consultancy_pms.sqlite` + active 4.0 MB WAL). Zero modifications made to working application code (`server.ts`, `server/*`, `src/*`) or production SQLite data during this audit.
+**Production Runtime Status:** Active on SQLite (`data/consultancy_pms.sqlite` + active 4.0 MB WAL). Zero modifications made to `src/`, `server/`, or production SQLite data.
 
 ---
 
@@ -75,11 +75,11 @@ Every finding and verification item in this report is classified under one of fo
 
 | ID | Component & Location | Finding | Severity | Status |
 |---|---|---|---|---|
-| **F-01** | `supabase/migrations/003_triggers_and_functions.sql` lines `408`, `534`, `600` (`enforce_document_handovers_auth`) | **Admin-Initiated Handover Self-Lock Bug & Parity Drift:** Line `408` permits `v_is_admin OR v_actor_team = 'Counseling Team'` to `INSERT` a handover (`counselor_id = v_actor_id`). However, on `UPDATE`, Branch A (follow-up submission, line `534`) requires `IF v_actor_id = OLD.counselor_id AND NOT v_is_admin`, while Branch B (line `600`) rejects `NEW.counselor_id = v_actor_id` with `'Counselors cannot acknowledge or verify their own handovers'`. If an `Admission_Manager` creates a handover for testing or urgent cover (`counselor_id = USR-ADMIN`) and that handover becomes `Partially Received` or `Disputed`, **no follow-up delivery can ever be submitted** (even by Admin) and Admin cannot acknowledge it either. Meanwhile, `server/handoverService.ts:629` strictly requires `Counseling Team` membership to initiate handovers. | **High** | `Locally tested` (drift confirmed by inspection; fix proposed in Section 7) |
-| **F-02** | `supabase/migrations/003_triggers_and_functions.sql` line `534` & `004_rls_policies.sql` line `478` vs `server/handoverService.ts:1277` | **Counseling Team Follow-Up Coverage Drift:** In SQLite `handoverService.ts:1277`, *any* active member of `'Counseling Team'` can submit a follow-up delivery batch on behalf of an absent colleague's `Partially Received` / `Disputed` handover (consistent with `handover_events.actor_id`). In PG `004` line `478` and `003` line `534`, `UPDATE` is strictly restricted to `counselor_id = current_pms_user_id()`. This is safe (tighter), but either RLS + trigger should allow `Counseling Team` peers for follow-up OR Phase 3 UI/docs must explicitly reflect strict original-counselor-only follow-up. | **Medium** | `Completed and verified` (discrepancy documented; decision proposed in Section 7) |
+| **F-01** | `supabase/migrations/003_triggers_and_functions.sql` lines `408-416`, `533-540`, `812` & `004_rls_policies.sql` line `467` | **Resolved (`P1-FIX-01`):** Aligned `document_handovers` `INSERT` strictly to `Counseling Team` across `003` and `004` (`Admission_Manager` in `Admission Team` blocked from initiating handovers; `Admission_Manager` in `Counseling Team` may initiate without hitting follow-up deadlock in Branch A via `v_actor_id = OLD.counselor_id AND v_actor_id <> OLD.receiving_employee_id`). Also hardened `document_requests` Transition 4 against premature `In Verification`. Covered by positive & negative local PG 15 tests. | **High** | `Locally tested` (Fixed in Phase 1 deliverables; requires Staging verification) |
+| **F-02** | `supabase/migrations/003_triggers_and_functions.sql` lines `533`, `778` & `004_rls_policies.sql` line `478` | **Resolved (`P1-FIX-01b` Option A Selected):** Enforced strict **original assigned counselor only** follow-up rule in both `003` (`document_handovers` Branch A and `document_requests` Transition 3) and `004` (`handovers_update_auth`), rejecting other `Counseling Team` peers and `Admission_Manager` from submitting follow-ups on another counselor's handover. Positive & negative PG 15 tests passing. (Note: `server/handoverService.ts:1277` intentionally untouched until Phase 3.) | **Medium** | `Locally tested` (Option A implemented; Phase 3 UI/server alignment pending) |
 | **F-03** | `supabase/migrations/003_triggers_and_functions.sql` lines `980-1002` | **Realtime Publication Ownership Notice:** On Supabase Cloud, `supabase_realtime` is owned by `supabase_admin`, not `postgres` or `wecare_migrator`. `003` wraps `ALTER PUBLICATION` with `EXCEPTION WHEN insufficient_privilege THEN RAISE NOTICE ...`, which prevents failure, **meaning `tasks`, `notifications`, and `document_handovers` will silently NOT be in `supabase_realtime` after SQL migration** unless explicitly added via Supabase Dashboard -> Database -> Replication (or `postgres`/SQL Editor check). | **High** | `Requires Supabase Cloud validation` |
 | **F-04** | `supabase/migrations/002_roles_and_grants.sql` | **No Passwords or Interactive Login Verification for Managed Postgres Roles:** `002` creates `wecare_migrator`, `wecare_app_user`, and `wecare_outbox_worker` cleanly, and Supabase Cloud restricts `CREATEROLE` or superuser DDL differently depending on whether scripts run as `postgres` via SQL Editor / Direct Connection. Role creation + password setting + PgBouncer `SESSION_USER` pass-through has NOT been tested on Supabase Cloud. | **High** | `Requires Supabase Cloud validation` |
-| **F-05** | `scripts/backup_crypto.ts` lines `19`, `85`, `135` | **Root-Default Key Path & Whole-File Buffer I/O:** Defaults `--key-file` to `/root/.wecare-pms-backups/.backup.key` (unusable by non-root CI/developer shells unless `--key-file` or `WECARE_BACKUP_KEY` is supplied) and reads entire files into RAM via `fs.readFileSync()` (safe under Render/Supabase 500MB free-tier dumps, but should enforce an explicit max file guard / clear error if >256 MB on Render 512 MB RAM containers). | **Low** | `Completed and verified` |
+| **F-05** | `scripts/backup_crypto.ts` lines `33`, `146-243` | **Resolved (`P1-FIX-02`):** Replaced hardcoded `/root/.wecare-pms-backups/.backup.key` fallback with portable `resolveDefaultKeyFile()` (`--key-file` -> `WECARE_BACKUP_KEY` -> `WECARE_BACKUP_KEY_FILE` -> `$HOME/.wecare-pms-backups/.backup.key`), added pre-read regular-file & `MAX_IN_MEMORY_BACKUP_BYTES` (256 MB) memory-safety limits, and guaranteed `try/finally` `.fill(0)` zeroization for key & plaintext/envelope buffers. Positive & negative tests passing. | **Low** | `Locally tested` |
 | **F-06** | `tests/phase1_security_and_migration.test.ts` Test #12 | **Live Staging Security Suite Untested:** Test #12 (`Live Staging Postgres Security Verification`) is skipped until a real Staging Supabase project is provisioned and `SUPABASE_STAGING_DB_URL` is configured. | **High** | `Requires user approval` / `Requires Supabase Cloud validation` |
 
 ---
@@ -119,7 +119,7 @@ Every finding and verification item in this report is classified under one of fo
 | ID | Risk Description | Likelihood | Impact | Mitigation | Current Status |
 |---|---|---|---|---|---|
 | **R-01** | Render Free IPv4-only egress fails to reach Supabase IPv6-only Direct DB host (`db.<ref>.supabase.co`) | High | High | Use Supabase IPv4-compatible **Pooler host** (`pooler.supabase.com` port 6543 for app transactions, 5432 session mode for migrations) with `<role>.<project_ref>`. | `Requires Supabase Cloud validation` |
-| **R-02** | Admin (`USR-ADMIN`) creates a handover via `003:408` and is permanently blocked from submitting follow-up or acknowledging it (`003:534`/`600`) | Medium | High | Apply Fix **P1-FIX-01** (align `003` with `handoverService.ts`: restrict handover creation to `Counseling Team` OR permit follow-up branch cleanly without deadlock). | `Requires user approval` |
+| **R-02** | Admin (`USR-ADMIN`) creates a handover via `003:408` and deadlocks on follow-up/acknowledgement (`003:534`/`600`) | Low (Fixed) | High | **Implemented (`P1-FIX-01` & `P1-FIX-01b` Option A):** `003` & `004` aligned to Counseling Team creation + original-counselor-only follow-up without Admin deadlock; verified via local PG 15 tests. | `Locally tested` |
 | **R-03** | `supabase_realtime` lacks `tasks`, `notifications`, `document_handovers` due to `insufficient_privilege` skip in `003` | High | Medium | Verify `pg_publication_tables` immediately after `003`; enable replication for those 3 tables in Supabase Dashboard or SQL Editor as `postgres`. | `Requires Supabase Cloud validation` |
 | **R-04** | Render Free 15-min inactivity sleep halts background `sheets_sync_queue` 10s worker while pending Sheet syncs wait | High | Medium | Run outbox sweep immediately after handover mutations (`await`), recover interrupted locks on Render startup, and keep `google_oauth_credentials` encrypted in Postgres so any instance resumes cleanly. | `Completed and verified` (architecture) / `Requires Supabase Cloud validation` |
 | **R-05** | Supabase Free 7-day inactivity pause stops app after long weekend/holiday break | Medium | Medium | Document manual unpause + optional free synthetic health ping (`GET /api/health`) every 3–5 days during active weeks; Staging & Prod backup before idle periods. | `Completed and verified` |
@@ -129,64 +129,27 @@ Every finding and verification item in this report is classified under one of fo
 
 ---
 
-## 7. Separate Proposed Change Set (Do NOT Apply Without User Approval)
+## 7. Applied Phase 1 Remediation Summary (`P1-FIX-01`, `P1-FIX-01b` Option A, `P1-FIX-02`)
 
-The following fixes are proposed **only as a reviewable diff** against Phase 1 deliverables. No migration or script files were modified during this audit.
+The approved Phase 1 fixes have been implemented without altering `src/`, `server/`, or production SQLite:
 
-### Proposed Fix P1-FIX-01 (`supabase/migrations/003_triggers_and_functions.sql`): Eliminate Admin Handover Follow-Up Deadlock & Clarify Team Parity
-*Target lines:* `408-413` and `533-538`
-
-```diff
---- a/supabase/migrations/003_triggers_and_functions.sql
-+++ b/supabase/migrations/003_triggers_and_functions.sql
-@@ -405,11 +405,12 @@ BEGIN
-     END IF;
- 
-     -- Enforce Counseling Team initiation rule (matches handoverService.ts)
--    IF NOT (v_is_admin OR v_actor_team = 'Counseling Team') THEN
-+    IF v_actor_team <> 'Counseling Team' THEN
-       RAISE EXCEPTION 'Only active Counseling Team members may create document handovers';
-     END IF;
-     IF NEW.counselor_id <> v_actor_id THEN
-       RAISE EXCEPTION 'Cannot spoof counselor_id on handover creation';
-     END IF;
-+    -- Note: Admission_Manager accounts whose team = 'Counseling Team' may initiate;
-+    -- Admission_Manager accounts in 'Admission Team' act as receivers/overseers rather than counselors.
-@@ -531,7 +532,7 @@ BEGIN
-   END IF;
- 
-   -- Branch A: Counselor submitting follow-up delivery batch
--  IF v_actor_id = OLD.counselor_id AND NOT v_is_admin THEN
-+  IF v_actor_id = OLD.counselor_id AND v_actor_id <> OLD.receiving_employee_id THEN
-     IF OLD.status NOT IN ('Partially Received', 'Disputed') THEN
-       RAISE EXCEPTION 'Follow-up deliveries can only be added to Partially Received or Disputed handovers';
-     END IF;
-```
-*Optional decision for user (`P1-FIX-01b`):* If Counseling Team colleagues (not only `OLD.counselor_id`) should be allowed to submit follow-up deliveries in PG just like `server/handoverService.ts:1277`, also update `004_rls_policies.sql:478` (`counselor_id = current_pms_user_id() OR _pms_user_in_active_team(current_pms_user_id(), 'Counseling Team')`) and change Branch A condition to `(v_actor_id = OLD.counselor_id OR v_actor_team = 'Counseling Team') AND v_actor_id <> OLD.receiving_employee_id`.
-
-### Proposed Fix P1-FIX-02 (`scripts/backup_crypto.ts`): Safe Key Path & Memory Guard for 512 MB Containers
-*Target lines:* `19` and `85`
-
-```diff
---- a/scripts/backup_crypto.ts
-+++ b/scripts/backup_crypto.ts
-@@ -16,7 +16,9 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync }
- const MAGIC_V2 = Buffer.from('WCBK02', 'ascii');
- const SALT_LEN = 16;
- const IV_LEN = 12;
- const TAG_LEN = 16;
--const DEFAULT_KEY_FILE = '/root/.wecare-pms-backups/.backup.key';
-+const DEFAULT_KEY_FILE =
-+  process.env.WECARE_BACKUP_KEY_FILE ||
-+  path.join(process.env.HOME || '/tmp', '.wecare-pms-backups', '.backup.key');
-+const MAX_IN_MEMORY_BACKUP_BYTES = 256 * 1024 * 1024; // 256 MB guard for 512 MB free-tier containers
-```
+1. **`P1-FIX-01` (`supabase/migrations/003_triggers_and_functions.sql`, `supabase/migrations/004_rls_policies.sql`):**
+   - Aligned `handovers_insert_auth` (`004`) and `enforce_document_handovers_auth()` (`003`) to strictly require `Counseling Team` membership for handover initiation (`Admission_Manager` accounts in `Admission Team` cannot initiate; dual-hatted `Admission_Manager` accounts in `Counseling Team` can initiate).
+   - Fixed Branch A in `enforce_document_handovers_auth()` (`v_actor_id = OLD.counselor_id AND v_actor_id <> OLD.receiving_employee_id`) so a dual-hatted manager in `Counseling Team` can submit follow-ups on their own disputed/partial handover without deadlocking, while still blocking self-acknowledgement.
+   - Added guard in `enforce_document_requests_auth()` Transition 4 preventing `In Verification` transition unless the linked handover status is `Follow-up Delivered`.
+2. **`P1-FIX-01b` Option A (`supabase/migrations/003_triggers_and_functions.sql`, `supabase/migrations/004_rls_policies.sql`):**
+   - Strictly enforces **original assigned counselor only** (`v_actor_id = OLD.counselor_id` / `OLD.assigned_counselor_id` with `Counseling Team` membership) for follow-up deliveries on both `document_handovers` and `document_requests`, blocking peer counselors and `Admission_Manager` from submitting follow-ups on another counselor's handover.
+3. **`P1-FIX-02` (`scripts/backup_crypto.ts`):**
+   - Added portable `resolveDefaultKeyFile()` and `loadPassphrase()` (`--key-file` -> `WECARE_BACKUP_KEY` -> `WECARE_BACKUP_KEY_FILE` -> `$HOME/.wecare-pms-backups/.backup.key`) plus regular-file validation.
+   - Enforced `MAX_IN_MEMORY_BACKUP_BYTES` (256 MB default / configurable `maxBytes`) pre-read file size and envelope checks, plus `try/finally` `.fill(0)` buffer zeroization across `encryptBufferGCM`, `decryptBufferGCM`, `encryptFileGCM`, `decryptFileGCM`, `verifyEncryptedFileGCM`, and `upgrade-cbc`.
+4. **Verification Matrix (`scripts/verify_schema_security.sql`, `tests/phase1_security_and_migration.test.ts`):**
+   - Added static alignment checks, key-path & memory-limit unit tests, and live PG 15 positive + negative tests for every rule above (`11 passed, 0 failed, 1 live-Staging skipped`; `tsc --noEmit` passed).
 
 ---
 
 ## 8. Recommended Next Steps (`Requires user approval`)
 
-1. **Review and approve Proposed Change Set (`P1-FIX-01` / `P1-FIX-02`)** and confirm preference on Counseling Team follow-up peer delegation (`P1-FIX-01b`).
-2. **Approve Phase 2 — Supabase Staging Setup** per `docs/PHASE2_STAGING_PLAN.md` and `docs/PHASE2_STAGING_CHECKLIST.md`.
+1. **Review revised Phase 1 ZIP and audit docs** (`docs/PHASE1_FINAL_AUDIT.md`, `docs/PHASE2_STAGING_PLAN.md`, `docs/PHASE2_STAGING_CHECKLIST.md`).
+2. **Approve Phase 2 — Supabase Staging Setup** when ready for remote cloud execution.
 3. Provision a dedicated **$0/month Staging Supabase project** (separate from any Production project) and populate local `.env.staging.local` (never committing or pasting secrets into chat).
 4. Execute Staging migrations (`001`–`004`), Staging data load (copied encrypted SQLite + synthetic fixture), Live Staging Security Verification (`RUN_LIVE_PG_TESTS=1`), Auth cutover dry-run, PG -> SQLite rollback drill, and Free-tier stress validation before touching any production code or cutover.

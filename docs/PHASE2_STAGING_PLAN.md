@@ -34,7 +34,7 @@
 - Set `ALLOW_SYNTHETIC_STAGING_FIXTURES=true` ONLY for Staging.
 
 ### Step 3: Provision Custom DB Roles, Passwords & Apply Approved Phase 1 SQL (`001`–`004`)
-- First apply user-approved **`P1-FIX-01`** (and `P1-FIX-02` if approved) to `003_triggers_and_functions.sql` / `backup_crypto.ts`.
+- Confirm **`P1-FIX-01`**, **`P1-FIX-01b` (Option A)**, and **`P1-FIX-02`** (already implemented and locally tested in Phase 1 files) are present before deploying SQL.
 - As `postgres` via Session Pooler (`5432`):
   1. Run `001_schema.sql`
   2. Run `002_roles_and_grants.sql`
@@ -44,7 +44,7 @@
   6. **Verify `supabase_realtime` publication membership**: inspect `pg_publication_tables` for `tasks`, `notifications`, `document_handovers`; if `003` logged `NOTICE: Skipping ALTER PUBLICATION`, add those 3 tables in **Supabase Dashboard -> Database -> Replication** (or SQL Editor as `postgres`).
 
 ### Step 4: Encrypted SQLite Snapshot + Synthetic Fixture -> Staging Migration
-- Do **not** snapshot the live WAL directly while writes occur: use a consistent backup copy (server stopped or SQLite online backup API -> `PRAGMA wal_checkpoint(TRUNCATE)` -> `PRAGMA integrity_check` -> `PRAGMA foreign_key_check`), verify original `data/consultancy_pms.sqlite` SHA-256 unchanged, and encrypt with `scripts/backup_crypto.ts`.
+- Do **not** snapshot the live WAL directly while writes occur: use a consistent backup copy (server stopped or SQLite online backup API -> `PRAGMA wal_checkpoint(TRUNCATE)` -> `PRAGMA integrity_check` -> `PRAGMA foreign_key_check`), verify original `data/consultancy_pms.sqlite` SHA-256 unchanged, and encrypt with `scripts/backup_crypto.ts` (uses `P1-FIX-02` portable key-path & 256 MB memory guard).
 - Decrypt the isolated snapshot copy into `/tmp/staging_source.sqlite`.
 - Dry-run `migrate_sqlite_to_pg.ts` (with `--synthetic-fixture tests/fixtures/handover_sync_synthetic_fixture.json` appended for handover/queue tables) and inspect generated SQL.
 - Execute `--apply` into Staging Postgres via `wecare_migrator` transaction and assert **exact 24-table row count + SHA-256 content parity**.
@@ -54,9 +54,9 @@
 - Run `RUN_LIVE_PG_TESTS=1` against `tests/phase1_security_and_migration.test.ts` (activating Test #12).
 - Explicitly prove on Staging Supabase:
   - `anon` cannot `SELECT`/`INSERT`/`UPDATE`/`DELETE` any of the 24 tables.
-  - `Admission_Manager` reads/manages allowed tables without deleting `audit_logs` or `handover_events`.
+  - `Admission_Manager` reads/manages allowed tables without deleting `audit_logs` or `handover_events`, cannot initiate handovers when assigned to `Admission Team`, and cannot submit follow-ups on another counselor's handover.
   - `Admission Team` consultant sees only own students/tasks/notifications/handovers; blocked from other consultants' students, `audit_logs`, `google_oauth_credentials`, `sheets_sync_queue`.
-  - `Counseling Team` consultant can create handovers (or fulfill open requests) and cannot acknowledge/verify own handovers (`counselor_id != receiving_employee_id`).
+  - `Counseling Team` consultant can create handovers; under **Option A (`P1-FIX-01b`)**, **only the original assigned counselor** can submit follow-up deliveries (neither peer counselors nor managers can hijack follow-up), and no actor can self-acknowledge (`counselor_id != receiving_employee_id`). (Phase 3 will align `server/handoverService.ts:1277` to match Option A.)
   - `wecare_outbox_worker` can poll/update `sheets_sync_queue` + `document_handovers` sync columns ONLY and fails `PERMISSION DENIED` on `student_applications`, `users.email`, `documents_json`, `google_oauth_credentials`.
 
 ### Step 6: Validate Non-Bypassable `DB_READ_ONLY` Maintenance Freeze on Staging

@@ -405,8 +405,11 @@ BEGIN
   -- INSERT Rules (Creation)
   -- -------------------------
   IF TG_OP = 'INSERT' THEN
-    IF NOT v_is_admin AND v_actor_team <> 'Counseling Team' THEN
-      RAISE EXCEPTION 'Only Counseling Team members or Admission_Manager can initiate document handovers'
+    -- P1-FIX-01: Enforce Counseling Team initiation rule (matches handoverService.ts & 004_rls_policies.sql)
+    -- Note: Admission_Manager accounts whose team = 'Counseling Team' may initiate;
+    -- Admission_Manager accounts in 'Admission Team' act as receivers/overseers rather than counselors.
+    IF v_actor_team <> 'Counseling Team' THEN
+      RAISE EXCEPTION 'Only active Counseling Team members may create document handovers'
         USING ERRCODE = '42501';
     END IF;
 
@@ -530,8 +533,8 @@ BEGIN
     RAISE EXCEPTION 'Cannot add or remove document items from an existing handover' USING ERRCODE = '42501';
   END IF;
 
-  -- Check Workflow Branch A: Counselor Follow-Up Delivery
-  IF v_actor_id = OLD.counselor_id AND NOT v_is_admin THEN
+  -- Check Workflow Branch A: Original Assigned Counselor Follow-Up Delivery (P1-FIX-01 / P1-FIX-01b Option A)
+  IF v_actor_id = OLD.counselor_id AND v_actor_id <> OLD.receiving_employee_id THEN
     IF v_actor_team <> 'Counseling Team' THEN
       RAISE EXCEPTION 'Counselor follow-up requires Counseling Team membership' USING ERRCODE = '42501';
     END IF;
@@ -774,8 +777,11 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- Transition 3: Counselor follow-up delivery (Partially Fulfilled / Disputed -> In Verification)
-  IF OLD.status IN ('Partially Fulfilled', 'Disputed') AND NEW.status = 'In Verification' AND v_actor_id = OLD.assigned_counselor_id THEN
+  -- Transition 3: Original assigned counselor follow-up delivery (P1-FIX-01b Option A)
+  IF OLD.status IN ('Partially Fulfilled', 'Disputed')
+     AND NEW.status = 'In Verification'
+     AND v_actor_id = OLD.assigned_counselor_id
+     AND v_actor_team = 'Counseling Team' THEN
     IF NEW.completed_at IS NOT NULL THEN
       RAISE EXCEPTION 'Follow-up verification transition cannot set completed_at' USING ERRCODE = '42501';
     END IF;
@@ -803,6 +809,9 @@ BEGIN
         RAISE EXCEPTION 'Request cannot be marked Completed unless linked handover is Accepted and completed_at is set'
           USING ERRCODE = '42501';
       END IF;
+    ELSIF NEW.status = 'In Verification' AND COALESCE(v_link.handover_status, '') <> 'Follow-up Delivered' THEN
+      RAISE EXCEPTION 'Request cannot transition to In Verification unless linked handover has a Follow-up Delivered batch'
+        USING ERRCODE = '42501';
     ELSIF NEW.completed_at IS NOT NULL THEN
       RAISE EXCEPTION 'completed_at must remain NULL unless request status is Completed' USING ERRCODE = '42501';
     END IF;
